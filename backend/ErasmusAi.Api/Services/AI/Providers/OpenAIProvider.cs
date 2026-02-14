@@ -8,23 +8,29 @@ namespace ErasmusAi.Api.Services.AI.Providers
     public class OpenAIProvider : IAIProvider
     {
         private readonly HttpClient _httpClient;
-        private readonly IConfiguration _configuration;
+        private readonly ProviderConfigService _configService;
 
-        public OpenAIProvider(HttpClient httpClient, IConfiguration configuration)
+        public OpenAIProvider(HttpClient httpClient, ProviderConfigService configService)
         {
             _httpClient = httpClient;
-            _configuration = configuration;
+            _configService = configService;
         }
 
         public async Task<string> GenerateAsync(string prompt)
         {
-            var apiKey = _configuration["AI:OpenAI:ApiKey"];
+            return await GenerateAsync(prompt, null);
+        }
+
+        public async Task<string> GenerateAsync(string prompt, string? modelName)
+        {
+            var apiKey = _configService.GetApiKey("openai");
             if (string.IsNullOrEmpty(apiKey))
             {
-                throw new InvalidOperationException("OpenAI API Key is missing in configuration.");
+                throw new InvalidOperationException("OpenAI API Key is missing. Please configure it in the Admin Panel.");
             }
 
-            var model = _configuration["AI:OpenAI:Model"] ?? "gpt-3.5-turbo";
+            // Allow runtime model selection if provided, otherwise default
+            var model = !string.IsNullOrEmpty(modelName) ? modelName : "gpt-3.5-turbo";
 
             _httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
@@ -41,10 +47,15 @@ namespace ErasmusAi.Api.Services.AI.Providers
             var content = new StringContent(JsonSerializer.Serialize(requestBody), Encoding.UTF8, "application/json");
 
             var response = await _httpClient.PostAsync("https://api.openai.com/v1/chat/completions", content);
-            response.EnsureSuccessStatusCode();
+            
+            if (!response.IsSuccessStatusCode)
+            {
+                var errorContent = await response.Content.ReadAsStringAsync();
+                throw new HttpRequestException($"OpenAI API failed with status code {response.StatusCode}: {errorContent}");
+            }
 
             var responseString = await response.Content.ReadAsStringAsync();
-            var jsonDoc = JsonDocument.Parse(responseString);
+            using var jsonDoc = JsonDocument.Parse(responseString);
 
             if (jsonDoc.RootElement.TryGetProperty("choices", out var choices) && choices.GetArrayLength() > 0)
             {

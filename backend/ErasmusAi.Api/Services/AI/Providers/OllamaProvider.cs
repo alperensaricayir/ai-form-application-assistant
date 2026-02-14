@@ -17,8 +17,14 @@ namespace ErasmusAi.Api.Services.AI.Providers
 
         public async Task<string> GenerateAsync(string prompt)
         {
+            return await GenerateAsync(prompt, null);
+        }
+
+        public async Task<string> GenerateAsync(string prompt, string? modelName)
+        {
             var baseUrl = _configuration["AI:Ollama:BaseUrl"];
-            var model = _configuration["AI:Ollama:Model"];
+            // Use requested model if provided, otherwise fallback to config default
+            var model = !string.IsNullOrEmpty(modelName) ? modelName : _configuration["AI:Ollama:Model"];
 
             if (string.IsNullOrEmpty(baseUrl))
             {

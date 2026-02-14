@@ -7,4 +7,9 @@ export interface AnswerGenerationRequest {
     additionalNotes?: string;
     characterLimit?: number;
     languageLevel?: string;
+    useContextCache?: boolean;
+    modelName?: string;
+    applicationContent?: string;
+    isMotivationLetter?: boolean;
+    enableTextTrimmer?: boolean;
 }

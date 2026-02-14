@@ -21,5 +21,15 @@ namespace ErasmusAi.Api.Models.AI
         public int? CharacterLimit { get; set; }
 
         public string? LanguageLevel { get; set; }
+
+        public bool UseContextCache { get; set; } = false;
+
+        public string? ModelName { get; set; }
+
+        // New properties for Application Mode
+        public string? ApplicationContent { get; set; }
+        public bool IsMotivationLetter { get; set; } = false;
+
+        public bool EnableTextTrimmer { get; set; } = false;
     }
 }

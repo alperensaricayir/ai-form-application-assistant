@@ -28,6 +28,7 @@ obj/
 *.sqlite
 appsettings.Development.json
 uploads/
+secrets.enc
 
 # OS
 Thumbs.db

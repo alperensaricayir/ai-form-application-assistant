@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { generateAnswer, apiTest, localLlmTest } from '../api/ai';
+import { useNavigate } from 'react-router-dom';
+import { generateAnswer, apiTest, localLlmTest, getAvailableModels, providerTest, getProviderStatus, ProviderType, ModelOption, chatWithAi } from '../api/ai';
 import { analyzeForm, analyzeProject } from '../api/analysis';
 import { AnswerGenerationRequest } from '../types/ai';
 import { usePdfTextExtractor } from '../hooks/usePdfTextExtractor';
@@ -8,6 +9,8 @@ import { QuestionCard } from '../components/QuestionCard';
 import { exportTextAsPdf } from '../utils/exportPdf';
 import useDarkMode from '../hooks/useDarkMode';
 import { parseQuickModeInput } from '../utils/quickModeParser';
+import { usePersistentState } from '../hooks/usePersistentState';
+import { usePersistence } from '../context/PersistenceContext';
 
 interface GeneratedQuestion {
     id: string;
@@ -18,75 +21,30 @@ interface GeneratedQuestion {
     usedFallback?: boolean; // Track if fallback was used
 }
 
-const DEFAULT_CV = `Alperen Sarıçayır  
-Passport: Turkish Special Passport  Date of birth: 17/12/2003 Phone number:  
-(+90) 5076152645 (Mobile)  Email address: alperensaricayir@gmail.com  LinkedIn:  
-https://www.linkedin.com/in/alperensaricayir   
-ERASMUS+ EUROPEAN SOLIDARITY CORPS VOLUNTEER – FUNDACIÓN CONDADO DE TABOADA –  
-11/11/2025 – 30/12/2025 – CAMBADOS, GALICIA, SPAIN  
-Supporting community based and youth related activities in a multicultural environment. 
-Participating in non formal education activities focused on social inclusion. 
-Improving English and basic Spanish language skills through daily communication. 
-Developing intercultural awareness by working with people from different backgrounds. 
-Supporting teamwork, communication and basic digital tasks when needed. 
-C# & .NET CORE DEVELOPER STUDENT INTERNSHIP – ACUNMEDYA AKADEMİ – 01/01/2025 – 25/03/2025  
-ISTANBUL, TURKEY  
-Learning and applying fundamental programming concepts using C# and .NET Core. 
-Developing console and web applications with C# and implementing object-oriented programming (OOP) 
-principles. 
-Working with SQL databases and integrating them into .NET applications. 
-Understanding and applying SOLID principles in software development. 
-Creating APIs using ASP.NET Core and MVC architecture. 
-Collaborating with other interns on software development projects. 
-Debugging and troubleshooting applications to improve functionality and performance. 
-Participating in workshops and technical discussions to enhance programming skills. 
-LOGO NEXT GENERATION YOUTH DEVELOPMENT PROGRAM – LOGO YAZILIM SAN. TIC. A.Ş. (LOGO 
-SOFTWARE INDUSTRY AND TRADE LIMITED COMPANY) – 25/07/2025 – Current – ISTANBUL, TURKEY  
-NextGeneration is a development program created by Logo Yazılım (Logo Software) to support the 
-sustainability of its partner ecosystem. The program is specifically designed for second generation young 
-representatives of Logo partners aged between 20 and 26, aiming to better prepare them to take over their 
-companies and lead them into the future. The estimated duration of the program is eight months. 
-16/09/2025 – CURRENT Eskişehir, Turkey  
-THIRD YEAR STUDENT, BACHELOR'S DEGREE OF MANAGEMENT INFORMATION 
-SYSTEMS Anadolu University  
-Website https://www.anadolu.edu.tr   
-Field of studyDatabase and network design and administration , Software and applications development and 
-analysis  
-WORK EXPERIENCE 
-EDUCATION AND TRAINING 
-1 / 2 
-28/08/2023 – 15/09/2025 Antalya, Turkey  
-COMPUTER PROGRAMMING, ASSOCIATE'S DEGREE (GRADUATED) Akdeniz Üniversitesi  
-Website https://www.akdeniz.edu.tr/  
-Level in EQF EQF level 5  
-31/08/2025 – CURRENT Istanbul, Turkey  
-TOURISM MANAGEMENT %100 SCHOLARSHIP (BACHELOR'S DEGREE) Istanbul Nişantaşı 
-University  
-Website https://www.nisantasi.edu.tr  
-LANGUAGE SKILLS  
-Level in EQF EQF level 6  
-Other language(s):   
-UNDERSTANDING 
-Listening 
-Reading 
-SPEAKING 
-Spoken 
-production 
-ENGLISH  
-B1 
-B1 
-B1 
-Levels: A1 and A2: Basic user; B1 and B2: Independent user; C1 and C2: Proficient user  
-Spoken 
-interaction 
-WRITING 
-B1 
-B1 
-2 / 2`;
+const DEFAULT_CV = `YOUR NAME
+Location: City, Country
+Email: you@example.com | Phone: +00 000 000 0000 | LinkedIn: https://linkedin.com/in/yourprofile
+
+SUMMARY
+- Short professional summary (2-4 lines)
+
+EXPERIENCE
+- Role — Company — Dates — Location
+  - Impact / responsibility #1
+  - Impact / responsibility #2
+
+EDUCATION
+- Degree — School — Dates
+
+SKILLS
+- Skill 1, Skill 2, Skill 3`;
 
 const MOTIVATION_LETTER_PROMPT = "Write a comprehensive and professional motivation letter for this application. Structure it with a formal introduction, body paragraphs highlighting relevant experience and skills from my CV, and a strong conclusion expressing enthusiasm. Address it to the Selection Committee.";
 
 const GeneratePage: React.FC = () => {
+    const navigate = useNavigate();
+    const { isKeepTextEnabled, toggleKeepText } = usePersistence();
+    
     // PDF Extraction Hook
     const { text: pdfText, loading: pdfLoading, error: pdfError, extract: extractPdf } = usePdfTextExtractor();
     
@@ -94,25 +52,46 @@ const GeneratePage: React.FC = () => {
     const { theme, toggleTheme } = useDarkMode();
 
     // Mode State
-    const [mode, setMode] = useState<'structured' | 'quick'>('structured');
-    const [quickInputText, setQuickInputText] = useState('');
+    const [mode, setMode] = useState<'structured' | 'quick' | 'application' | 'chat'>('structured');
+    const [useContextCache, setUseContextCache] = useState(false);
+    const [enableTextTrimmer, setEnableTextTrimmer] = useState(false);
+    const [quickInputText, setQuickInputText] = usePersistentState<string>('erasmus_ai_quick_input', '');
+    
+    // Chat Mode State
+    const [chatMessage, setChatMessage] = useState('');
+    const [chatReply, setChatReply] = useState<string | null>(null);
+    const [chatLoading, setChatLoading] = useState(false);
+    const [chatResponseTime, setChatResponseTime] = useState<number | null>(null);
+    const [chatError, setChatError] = useState<string | null>(null);
+    
+    // Application Mode State
+    const [appModeCv, setAppModeCv] = usePersistentState<string>('erasmus_ai_app_cv', '');
+    const [appModeProjectInfo, setAppModeProjectInfo] = usePersistentState<string>('erasmus_ai_app_project', '');
+    const [appModeNotes, setAppModeNotes] = usePersistentState<string>('erasmus_ai_app_notes', '');
+    const [appModeResult, setAppModeResult] = useState<string | null>(null);
+    type ApplicationGeneratingMode = 'answers' | 'motivation' | null;
+    const [appModeGenerating, setAppModeGenerating] = useState<ApplicationGeneratingMode>(null);
+    const [appModeError, setAppModeError] = useState<string | null>(null);
+
+    // Model Selection State
+    const [availableModels, setAvailableModels] = useState<ModelOption[]>([]);
+    const [activeModel, setActiveModel] = useState<string>('');
+    const [modelLoading, setModelLoading] = useState(false);
+    const [modelError, setModelError] = useState<string | null>(null);
 
     // Form State
-    const [cvContent, setCvContent] = useState(() => {
-        const savedCv = localStorage.getItem('erasmus_ai_cv_content');
-        return savedCv || DEFAULT_CV;
-    });
+    const [cvContent, setCvContent] = usePersistentState<string>('erasmus_ai_cv_content', DEFAULT_CV);
     const [cvInputType, setCvInputType] = useState<'text' | 'pdf'>('text');
     const [applicationType, setApplicationType] = useState('');
     const [programTopic, setProgramTopic] = useState('');
-    const [fullQuestionText, setFullQuestionText] = useState('');
+    const [fullQuestionText, setFullQuestionText] = usePersistentState<string>('erasmus_ai_questions', '');
     const [languageLevel, setLanguageLevel] = useState('A2 English'); // Default value
     const [characterLimit, setCharacterLimit] = useState<number | undefined>(undefined);
-    const [additionalNotes, setAdditionalNotes] = useState('');
+    const [additionalNotes, setAdditionalNotes] = usePersistentState<string>('erasmus_ai_notes', '');
 
     // Auto-fill Input States
-    const [fullFormText, setFullFormText] = useState('');
-    const [projectInfoText, setProjectInfoText] = useState('');
+    const [fullFormText, setFullFormText] = usePersistentState<string>('erasmus_ai_full_form', '');
+    const [projectInfoText, setProjectInfoText] = usePersistentState<string>('erasmus_ai_project_info', '');
     
     // Loading States for Analysis
     const [analyzingForm, setAnalyzingForm] = useState(false);
@@ -135,11 +114,106 @@ const GeneratePage: React.FC = () => {
     // Utility Bar State
     const [apiTestStatus, setApiTestStatus] = useState<{ loading: boolean; success: boolean | null; message: string | null }>({ loading: false, success: null, message: null });
     const [llmTestStatus, setLlmTestStatus] = useState<{ loading: boolean; success: boolean | null; message: string | null }>({ loading: false, success: null, message: null });
+    const [providerTestStatus, setProviderTestStatus] = useState<{ loading: boolean; success: boolean | null; message: string | null }>({ loading: false, success: null, message: null });
+    const [activeProvider, setActiveProvider] = useState<ProviderType>('Unknown');
 
-    // Effect to persist CV content to localStorage
+    const isOllama = activeProvider === 'Ollama';
+
+    type ModelStatusResponse = { status: string; provider: ProviderType; model: string };
+
+    const isHeavyOllamaModel = (model: string): boolean => {
+        const m = model.toLowerCase();
+        if (m.includes('llama3:8b')) return true;
+        if (m.includes('mistral')) return true;
+        return /\b(8b|9b|10b|11b|12b|13b|14b|15b|16b|20b|22b|27b|30b|32b|34b|70b)\b/.test(m);
+    };
+
+    const postAdminSetModel = async (model: string): Promise<ModelStatusResponse> => {
+        const baseUrl = (import.meta.env.VITE_API_BASE_URL && String(import.meta.env.VITE_API_BASE_URL).trim())
+            ? String(import.meta.env.VITE_API_BASE_URL)
+            : 'http://localhost:5137';
+
+        const res = await fetch(`${baseUrl}/api/admin/set-model`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model })
+        });
+
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok) {
+            const text = await res.text();
+            throw new Error(`set-model failed (${res.status}): ${text}`);
+        }
+        if (!contentType.includes('application/json')) {
+            const text = await res.text();
+            throw new Error(`set-model returned non-JSON: ${text}`);
+        }
+
+        const json = (await res.json()) as unknown;
+        if (!json || typeof json !== 'object') {
+            throw new Error('set-model returned invalid JSON');
+        }
+
+        const obj = json as { status?: unknown; provider?: unknown; model?: unknown };
+        const status = typeof obj.status === 'string' ? obj.status : 'OK';
+        const provider = (obj.provider === 'Ollama' || obj.provider === 'Groq' || obj.provider === 'Unknown')
+            ? obj.provider
+            : 'Unknown';
+        const returnedModel = typeof obj.model === 'string' ? obj.model : '';
+
+        return { status, provider, model: returnedModel };
+    };
+
+    const handleModelChange = async (nextModel: string) => {
+        try {
+            if (activeProvider === 'Ollama' && isHeavyOllamaModel(nextModel)) {
+                console.warn('Heavy model selected — may cause timeout.');
+            }
+
+            await postAdminSetModel(nextModel);
+            const refreshed = await getProviderStatus();
+            setActiveProvider(refreshed.provider);
+            setActiveModel(refreshed.model);
+        } catch (e) {
+            console.error('Failed to set model', e);
+        }
+    };
+
+    // Effect to sync provider + model from backend on mount
     useEffect(() => {
-        localStorage.setItem('erasmus_ai_cv_content', cvContent);
-    }, [cvContent]);
+        const fetchData = async () => {
+            setModelLoading(true);
+            try {
+                const status = await getProviderStatus();
+                setActiveProvider(status.provider);
+                setActiveModel(status.model);
+
+                if (status.provider === 'Ollama' && isHeavyOllamaModel(status.model)) {
+                    console.warn('Heavy model selected — may cause timeout.');
+                }
+
+                const models = await getAvailableModels();
+                setAvailableModels(models);
+
+                const hasModel = models.some(m => m.id === status.model);
+                const needsDefault = !status.model || status.model === 'Unknown' || !hasModel;
+
+                if (needsDefault && models.length > 0 && status.provider !== 'Unknown') {
+                    await postAdminSetModel(models[0].id);
+                    const refreshed = await getProviderStatus();
+                    setActiveProvider(refreshed.provider);
+                    setActiveModel(refreshed.model);
+                }
+
+            } catch (err) {
+                console.error("Failed to fetch models", err);
+                setModelError("Model list unavailable");
+            } finally {
+                setModelLoading(false);
+            }
+        };
+        fetchData();
+    }, []);
 
     // Effect to update CV content when PDF text is extracted
     useEffect(() => {
@@ -216,14 +290,15 @@ const GeneratePage: React.FC = () => {
         const isFallback = !applicationType || !programTopic;
 
         const requestData: AnswerGenerationRequest = {
-            cvContent,
-            applicationType: applicationType, // Backend handles empty string as fallback
-            programTopic: programTopic,       // Backend handles empty string as fallback
-            question: question.question,
-            languageLevel,
-            characterLimit: characterLimit || undefined,
-            additionalNotes: additionalNotes || undefined
-        };
+                cvContent,
+                applicationType: applicationType, // Backend handles empty string as fallback
+                programTopic: programTopic,       // Backend handles empty string as fallback
+                question: question.question,
+                languageLevel,
+                characterLimit: characterLimit || undefined,
+                additionalNotes: additionalNotes || undefined,
+                enableTextTrimmer,
+            };
 
         try {
             const answer = await generateAnswer(requestData);
@@ -253,9 +328,7 @@ const GeneratePage: React.FC = () => {
             alert('Please provide CV content first.');
             return;
         }
-        // Removed strict validation for applicationType and programTopic
-        // Allowed fallback execution
-
+        
         setIsBulkGenerating(true);
         setBulkProgress({ current: 0, total: questions.length });
 
@@ -267,7 +340,36 @@ const GeneratePage: React.FC = () => {
                 continue;
             }
 
-            await generateSingleQuestion(question);
+            // In Optimized Mode (UseContextCache), we could theoretically reduce once here 
+            // and pass it down, but the current backend API expects context per request 
+            // unless we refactor to a stateful backend (which we avoided).
+            // So we rely on the backend's "Aggressive Reduction" flag.
+            
+            setQuestions(prev => prev.map(q => q.id === question.id ? { ...q, loading: true } : q));
+
+            const requestData: AnswerGenerationRequest = {
+                cvContent,
+                applicationType: applicationType,
+                programTopic: programTopic,
+                question: question.question,
+                languageLevel,
+                characterLimit: characterLimit || undefined,
+                additionalNotes: additionalNotes || undefined,
+                useContextCache: useContextCache, // Send the toggle state
+                enableTextTrimmer,
+            };
+
+            try {
+                const answer = await generateAnswer(requestData);
+                setQuestions(prev => prev.map(q => 
+                    q.id === question.id ? { ...q, answer, loading: false } : q
+                ));
+            } catch (err: any) {
+                setQuestions(prev => prev.map(q => 
+                    q.id === question.id ? { ...q, error: err.message || 'Failed', loading: false } : q
+                ));
+            }
+
             setBulkProgress(prev => prev ? { ...prev, current: i + 1 } : null);
         }
 
@@ -314,7 +416,8 @@ const GeneratePage: React.FC = () => {
                     question: questionObj.question,
                     languageLevel,
                     characterLimit: characterLimit || undefined,
-                    additionalNotes: undefined
+                    additionalNotes: undefined,
+                    enableTextTrimmer,
                 };
 
                 const answer = await generateAnswer(requestData);
@@ -329,6 +432,49 @@ const GeneratePage: React.FC = () => {
 
         setIsBulkGenerating(false);
         setBulkProgress(null);
+    };
+
+    const handleApplicationModeGenerate = async (isMotivationLetter: boolean) => {
+        if (!appModeCv.trim()) {
+            alert('Please provide your CV content.');
+            return;
+        }
+        if (!appModeProjectInfo.trim()) {
+            alert('Please provide project or application details.');
+            return;
+        }
+
+        setAppModeGenerating(isMotivationLetter ? 'motivation' : 'answers');
+        setAppModeError(null);
+        setAppModeResult(null);
+
+        const requestData: AnswerGenerationRequest = {
+            cvContent: appModeCv,
+            applicationType: 'Application Mode',
+            programTopic: 'Application Mode',
+            question: isMotivationLetter ? 'Generate Motivation Letter' : 'Generate Application Answers',
+            additionalNotes: appModeNotes || undefined,
+            
+            applicationContent: appModeProjectInfo,
+            isMotivationLetter: isMotivationLetter,
+            enableTextTrimmer
+        };
+
+        try {
+            const result = await generateAnswer(requestData);
+            setAppModeResult(result);
+        } catch (err: unknown) {
+            const message = err instanceof Error ? err.message : 'Failed to generate content';
+            setAppModeError(message);
+        } finally {
+            setAppModeGenerating(null);
+        }
+    };
+
+    const handleCopyAppResult = () => {
+        if (appModeResult) {
+            navigator.clipboard.writeText(appModeResult);
+        }
     };
 
     const handleApiTest = async () => {
@@ -349,6 +495,21 @@ const GeneratePage: React.FC = () => {
             setLlmTestStatus({ loading: false, success: true, message: 'LLM OK' });
         } catch (err: any) {
             setLlmTestStatus({ loading: false, success: false, message: 'Failed' });
+            console.error(err);
+        }
+    };
+
+    const handleProviderTest = async () => {
+        setProviderTestStatus({ loading: true, success: null, message: null });
+        try {
+            const success = await providerTest();
+            if (success) {
+                setProviderTestStatus({ loading: false, success: true, message: 'Provider OK' });
+            } else {
+                setProviderTestStatus({ loading: false, success: false, message: 'Provider Failed' });
+            }
+        } catch (err: any) {
+            setProviderTestStatus({ loading: false, success: false, message: 'Error' });
             console.error(err);
         }
     };
@@ -390,7 +551,8 @@ const GeneratePage: React.FC = () => {
             question: MOTIVATION_LETTER_PROMPT,
             languageLevel,
             characterLimit: undefined, // Usually motivation letters are longer
-            additionalNotes: additionalNotes || undefined
+            additionalNotes: additionalNotes || undefined,
+            enableTextTrimmer,
         };
 
         try {
@@ -418,11 +580,55 @@ const GeneratePage: React.FC = () => {
         }
     };
 
+    const handleChatSubmit = async () => {
+        if (!chatMessage.trim()) return;
+
+        setChatLoading(true);
+        setChatReply(null);
+        setChatResponseTime(null);
+        setChatError(null);
+
+        try {
+            const result = await chatWithAi(chatMessage);
+            if (result.success) {
+                setChatReply(result.response);
+                setChatResponseTime(result.durationMs);
+            } else {
+                setChatError('Chat failed with unknown error');
+            }
+        } catch (err: any) {
+            setChatError(err.message || 'Chat failed');
+        } finally {
+            setChatLoading(false);
+        }
+    };
+
     return (
         <div className="min-h-screen bg-gray-50 dark:bg-gray-900 py-12 px-4 sm:px-6 lg:px-8 transition-colors duration-200">
             <div className="max-w-4xl mx-auto space-y-8">
                 {/* Utility Bar */}
-                <div className="flex justify-end space-x-4">
+                <div className="flex flex-wrap items-center justify-end gap-2 sm:gap-4">
+                    {/* Active Provider Badge */}
+                    <div className={`px-2 py-1 rounded uppercase tracking-wide border ${
+                        activeProvider === 'Groq' ? 'bg-orange-100 text-orange-800 border-orange-200 dark:bg-orange-900 dark:text-orange-200' :
+                        activeProvider === 'Ollama' ? 'bg-blue-100 text-blue-800 border-blue-200 dark:bg-blue-900 dark:text-blue-200' :
+                        'bg-gray-100 text-gray-800 border-gray-200 dark:bg-gray-700 dark:text-gray-300'
+                    }`}>
+                        <div className="text-xs font-bold">
+                            ACTIVE PROVIDER: {activeProvider.toUpperCase()}
+                        </div>
+                        <div className="text-sm opacity-70 mt-1 normal-case">
+                            Active Model: {activeModel || 'Unknown'}
+                        </div>
+                    </div>
+
+                    <button
+                        onClick={() => navigate('/admin')}
+                        className="px-3 py-1 text-xs font-medium rounded border border-gray-300 bg-white text-gray-600 hover:bg-gray-50 dark:bg-gray-800 dark:text-gray-300 dark:border-gray-600 dark:hover:bg-gray-700 transition-colors"
+                    >
+                        Admin Panel
+                    </button>
+                    
                     <div className="flex items-center space-x-2">
                         <button
                             onClick={handleApiTest}
@@ -435,17 +641,15 @@ const GeneratePage: React.FC = () => {
                         >
                             {apiTestStatus.loading ? 'Testing...' : 'API Test'}
                         </button>
-                        {apiTestStatus.message && (
-                             <span className={`text-xs ${apiTestStatus.success ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}`}>
-                                {apiTestStatus.message}
-                             </span>
-                        )}
                     </div>
+
                     <div className="flex items-center space-x-2">
                         <button
                             onClick={handleLlmTest}
-                            disabled={llmTestStatus.loading}
+                            disabled={llmTestStatus.loading || !isOllama}
+                            title={!isOllama ? 'Available only for Ollama' : ''}
                             className={`px-3 py-1 text-xs font-medium rounded border transition-colors ${
+                                !isOllama ? 'opacity-50 cursor-not-allowed bg-gray-100 text-gray-400 border-gray-200 dark:bg-gray-800 dark:text-gray-600' :
                                 llmTestStatus.success === true ? 'bg-green-100 text-green-800 border-green-200 dark:bg-green-900 dark:text-green-200 dark:border-green-800' : 
                                 llmTestStatus.success === false ? 'bg-red-100 text-red-800 border-red-200 dark:bg-red-900 dark:text-red-200 dark:border-red-800' : 
                                 'bg-white text-gray-600 border-gray-300 hover:bg-gray-50 dark:bg-gray-800 dark:text-gray-300 dark:border-gray-600 dark:hover:bg-gray-700'
@@ -453,13 +657,62 @@ const GeneratePage: React.FC = () => {
                         >
                              {llmTestStatus.loading ? 'Testing...' : 'Local LLM Test'}
                         </button>
-                         {llmTestStatus.message && (
-                             <span className={`text-xs ${llmTestStatus.success ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}`}>
-                                {llmTestStatus.message}
-                             </span>
-                        )}
+                    </div>
+
+                    <div className="flex items-center space-x-2">
+                        <button
+                            onClick={handleProviderTest}
+                            disabled={providerTestStatus.loading}
+                            className={`px-3 py-1 text-xs font-medium rounded border transition-colors ${
+                                providerTestStatus.success === true ? 'bg-green-100 text-green-800 border-green-200 dark:bg-green-900 dark:text-green-200 dark:border-green-800' : 
+                                providerTestStatus.success === false ? 'bg-red-100 text-red-800 border-red-200 dark:bg-red-900 dark:text-red-200 dark:border-red-800' : 
+                                'bg-white text-gray-600 border-gray-300 hover:bg-gray-50 dark:bg-gray-800 dark:text-gray-300 dark:border-gray-600 dark:hover:bg-gray-700'
+                            }`}
+                        >
+                             {providerTestStatus.loading ? 'Testing...' : 'LLM API Test'}
+                        </button>
                     </div>
                     
+                    {/* Memory Mode Toggle */}
+                    <button
+                        onClick={toggleKeepText}
+                        className={`px-3 py-1 text-xs font-medium rounded border transition-colors ${
+                            isKeepTextEnabled 
+                                ? 'bg-green-100 text-green-800 border-green-200 dark:bg-green-900 dark:text-green-200 dark:border-green-800' 
+                                : 'bg-gray-100 text-gray-800 border-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:border-gray-600'
+                        }`}
+                        title="When enabled, your inputs are saved automatically."
+                    >
+                        {isKeepTextEnabled ? 'Keep Text On Refresh' : 'Keep Text Off'}
+                    </button>
+                    
+                    {/* Model Selector */}
+                    <div className="relative">
+                        <select
+                            value={activeModel}
+                            onChange={(e) => void handleModelChange(e.target.value)}
+                            disabled={modelLoading || availableModels.length === 0}
+                            className="appearance-none bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 py-1 pl-3 pr-8 rounded text-xs font-medium focus:outline-none focus:ring-1 focus:ring-indigo-500 focus:border-indigo-500"
+                        >
+                            {modelLoading ? (
+                                <option>Loading models...</option>
+                            ) : modelError ? (
+                                <option>Offline</option>
+                            ) : (
+                                availableModels.map((m) => (
+                                    <option key={m.id} value={m.id}>
+                                        {m.name}
+                                    </option>
+                                ))
+                            )}
+                        </select>
+                        <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center px-2 text-gray-700 dark:text-gray-300">
+                            <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7" />
+                            </svg>
+                        </div>
+                    </div>
+
                     {/* Dark Mode Toggle */}
                     <button
                         onClick={toggleTheme}
@@ -485,35 +738,73 @@ const GeneratePage: React.FC = () => {
                     <p className="mt-2 text-sm text-gray-600 dark:text-gray-400">Generate professional answers for your application forms.</p>
                 </div>
 
-                {/* Mode Toggle */}
-                <div className="flex justify-center border-b border-gray-200 dark:border-gray-700">
-                    <nav className="-mb-px flex space-x-8" aria-label="Tabs">
-                        <button
-                            onClick={() => setMode('structured')}
-                            className={`${
-                                mode === 'structured'
-                                    ? 'border-indigo-500 text-indigo-600 dark:text-indigo-400'
-                                    : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300 dark:text-gray-400 dark:hover:text-gray-300'
-                            } whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm transition-colors`}
-                        >
-                            Structured Mode
-                        </button>
-                        <button
-                            onClick={() => setMode('quick')}
-                            className={`${
-                                mode === 'quick'
-                                    ? 'border-indigo-500 text-indigo-600 dark:text-indigo-400'
-                                    : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300 dark:text-gray-400 dark:hover:text-gray-300'
-                            } whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm transition-colors`}
-                        >
-                            Quick Mode
-                        </button>
-                    </nav>
-                </div>
+                        {/* Mode Toggles */}
+                        <div className="flex space-x-4 mb-6 border-b border-gray-200 dark:border-gray-700">
+                            <button
+                                onClick={() => setMode('structured')}
+                                className={`pb-2 px-1 text-sm font-medium transition-colors ${
+                                    mode === 'structured'
+                                        ? 'border-b-2 border-indigo-500 text-indigo-600 dark:text-indigo-400'
+                                        : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-300'
+                                }`}
+                            >
+                                Structured Mode
+                            </button>
+                            <button
+                                onClick={() => setMode('quick')}
+                                className={`pb-2 px-1 text-sm font-medium transition-colors ${
+                                    mode === 'quick'
+                                        ? 'border-b-2 border-indigo-500 text-indigo-600 dark:text-indigo-400'
+                                        : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-300'
+                                }`}
+                            >
+                                Quick Mode
+                            </button>
+                            <button
+                                onClick={() => setMode('application')}
+                                className={`pb-2 px-1 text-sm font-medium transition-colors ${
+                                    mode === 'application'
+                                        ? 'border-b-2 border-indigo-500 text-indigo-600 dark:text-indigo-400'
+                                        : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-300'
+                                }`}
+                            >
+                                Application Mode
+                            </button>
+                            <button
+                                onClick={() => setMode('chat')}
+                                className={`pb-2 px-1 text-sm font-medium transition-colors ${
+                                    mode === 'chat'
+                                        ? 'border-b-2 border-indigo-500 text-indigo-600 dark:text-indigo-400'
+                                        : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-300'
+                                }`}
+                            >
+                                AI Chat (Test)
+                            </button>
+                        </div>
 
                 {/* Conditional Content */}
                 {mode === 'structured' ? (
                     <div className="bg-white dark:bg-gray-800 shadow rounded-lg p-6 sm:p-8 space-y-8 transition-colors duration-200 animate-fadeIn">
+                        
+                         {/* Text Trimmer Toggle for Structured Mode */}
+                         <div className="flex justify-end">
+                            <div className="flex items-center space-x-2">
+                                <span className="text-sm font-medium text-gray-700 dark:text-gray-300">
+                                    Text Trimmer
+                                </span>
+                                <button 
+                                    onClick={() => setEnableTextTrimmer(!enableTextTrimmer)}
+                                    className={`relative inline-flex flex-shrink-0 h-6 w-11 border-2 border-transparent rounded-full cursor-pointer transition-colors ease-in-out duration-200 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-green-500 ${enableTextTrimmer ? 'bg-green-600' : 'bg-gray-200 dark:bg-gray-700'}`}
+                                >
+                                    <span className="sr-only">Enable Text Trimmer</span>
+                                    <span
+                                        aria-hidden="true"
+                                        className={`${enableTextTrimmer ? 'translate-x-5' : 'translate-x-0'} pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow transform ring-0 transition ease-in-out duration-200`}
+                                    />
+                                </button>
+                            </div>
+                        </div>
+
                         {/* CV Section */}
                         <div className="space-y-4">
                             <div className="flex items-center justify-between">
@@ -814,9 +1105,29 @@ const GeneratePage: React.FC = () => {
                             )}
                         </div>
                     </div>
-                ) : (
+                ) : mode === 'quick' ? (
                     // Quick Mode Content
                     <div className="bg-white dark:bg-gray-800 shadow rounded-lg p-6 sm:p-8 space-y-8 transition-colors duration-200 animate-fadeIn">
+                         
+                         {/* Text Trimmer Toggle for Quick Mode */}
+                         <div className="flex justify-end">
+                            <div className="flex items-center space-x-2">
+                                <span className="text-sm font-medium text-gray-700 dark:text-gray-300">
+                                    Text Trimmer
+                                </span>
+                                <button 
+                                    onClick={() => setEnableTextTrimmer(!enableTextTrimmer)}
+                                    className={`relative inline-flex flex-shrink-0 h-6 w-11 border-2 border-transparent rounded-full cursor-pointer transition-colors ease-in-out duration-200 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-green-500 ${enableTextTrimmer ? 'bg-green-600' : 'bg-gray-200 dark:bg-gray-700'}`}
+                                >
+                                    <span className="sr-only">Enable Text Trimmer</span>
+                                    <span
+                                        aria-hidden="true"
+                                        className={`${enableTextTrimmer ? 'translate-x-5' : 'translate-x-0'} pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow transform ring-0 transition ease-in-out duration-200`}
+                                    />
+                                </button>
+                            </div>
+                        </div>
+
                          <div className="space-y-4">
                             <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Paste Everything (CV + Form + Project Info + Notes)</label>
                             <textarea
@@ -840,11 +1151,223 @@ const GeneratePage: React.FC = () => {
                             </div>
                         </div>
                     </div>
+                ) : mode === 'application' ? (
+                    // Application Mode Content
+                    <div className="bg-white dark:bg-gray-800 shadow rounded-lg p-6 sm:p-8 space-y-8 transition-colors duration-200 animate-fadeIn">
+                        
+                        {/* Text Trimmer Toggle for Application Mode */}
+                         <div className="flex justify-end">
+                            <div className="flex items-center space-x-2">
+                                <span className="text-sm font-medium text-gray-700 dark:text-gray-300">
+                                    Text Trimmer
+                                </span>
+                                <button 
+                                    onClick={() => setEnableTextTrimmer(!enableTextTrimmer)}
+                                    className={`relative inline-flex flex-shrink-0 h-6 w-11 border-2 border-transparent rounded-full cursor-pointer transition-colors ease-in-out duration-200 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-green-500 ${enableTextTrimmer ? 'bg-green-600' : 'bg-gray-200 dark:bg-gray-700'}`}
+                                >
+                                    <span className="sr-only">Enable Text Trimmer</span>
+                                    <span
+                                        aria-hidden="true"
+                                        className={`${enableTextTrimmer ? 'translate-x-5' : 'translate-x-0'} pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow transform ring-0 transition ease-in-out duration-200`}
+                                    />
+                                </button>
+                            </div>
+                        </div>
+
+                        {/* Section 1: CV */}
+                        <div className="space-y-2">
+                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">
+                                CV & About You
+                            </label>
+                            <textarea
+                                rows={8}
+                                className="block w-full rounded-md border-gray-300 dark:border-gray-600 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 sm:text-sm border p-2 bg-white dark:bg-gray-700 text-gray-900 dark:text-white placeholder-gray-400 dark:placeholder-gray-500"
+                                placeholder="Paste your CV and everything about yourself."
+                                value={appModeCv}
+                                onChange={(e) => setAppModeCv(e.target.value)}
+                            />
+                        </div>
+
+                        {/* Section 2: Application Info */}
+                        <div className="space-y-2">
+                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">
+                                Project / Internship / Company Info
+                            </label>
+                            <textarea
+                                rows={8}
+                                className="block w-full rounded-md border-gray-300 dark:border-gray-600 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 sm:text-sm border p-2 bg-white dark:bg-gray-700 text-gray-900 dark:text-white placeholder-gray-400 dark:placeholder-gray-500"
+                                placeholder="Paste project description, internship details, company info, full form questions, youth exchange description etc."
+                                value={appModeProjectInfo}
+                                onChange={(e) => setAppModeProjectInfo(e.target.value)}
+                            />
+                        </div>
+
+                        {/* Section 3: Notes */}
+                        <div className="space-y-2">
+                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">
+                                Additional Notes (Optional)
+                            </label>
+                            <textarea
+                                rows={3}
+                                className="block w-full rounded-md border-gray-300 dark:border-gray-600 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 sm:text-sm border p-2 bg-white dark:bg-gray-700 text-gray-900 dark:text-white placeholder-gray-400 dark:placeholder-gray-500"
+                                placeholder="e.g. Write in A2 English, focus on leadership, be more emotional..."
+                                value={appModeNotes}
+                                onChange={(e) => setAppModeNotes(e.target.value)}
+                            />
+                        </div>
+
+                        {/* Section 4: Actions */}
+                        <div className="flex flex-col sm:flex-row space-y-4 sm:space-y-0 sm:space-x-4 pt-4 border-t border-gray-200 dark:border-gray-700">
+                            <button
+                                onClick={() => handleApplicationModeGenerate(false)}
+                                disabled={appModeGenerating !== null || !appModeCv || !appModeProjectInfo}
+                                className={`flex-1 px-6 py-3 border border-transparent text-base font-medium rounded-md shadow-sm text-white transition-all duration-200 ${appModeGenerating !== null || !appModeCv || !appModeProjectInfo ? 'bg-indigo-400 dark:bg-indigo-500 cursor-not-allowed' : 'bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-600 dark:hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500'}`}
+                            >
+                                {appModeGenerating === 'answers' ? 'Generating...' : 'Generate Answers'}
+                            </button>
+                            
+                            <button
+                                onClick={() => handleApplicationModeGenerate(true)}
+                                disabled={appModeGenerating !== null || !appModeCv || !appModeProjectInfo}
+                                className={`flex-1 px-6 py-3 border border-transparent text-base font-medium rounded-md shadow-sm text-white transition-all duration-200 ${appModeGenerating !== null || !appModeCv || !appModeProjectInfo ? 'bg-purple-400 dark:bg-purple-500 cursor-not-allowed' : 'bg-purple-600 hover:bg-purple-700 dark:bg-purple-600 dark:hover:bg-purple-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-purple-500'}`}
+                            >
+                                {appModeGenerating === 'motivation' ? 'Generating...' : 'Generate Motivation Letter'}
+                            </button>
+                        </div>
+
+                        {/* Error Message */}
+                        {appModeError && (
+                            <div className="bg-red-50 dark:bg-red-900/30 border-l-4 border-red-400 p-4 rounded-md">
+                                <p className="text-sm text-red-700 dark:text-red-400">{appModeError}</p>
+                            </div>
+                        )}
+
+                        {/* Result Display */}
+                        {appModeResult && (
+                            <div className="mt-6 bg-gray-50 dark:bg-gray-700/50 rounded-lg border border-gray-200 dark:border-gray-600 shadow-sm overflow-hidden animate-fadeIn">
+                                <div className="px-4 py-3 bg-gray-100 dark:bg-gray-600 border-b border-gray-200 dark:border-gray-500 flex justify-between items-center">
+                                    <h4 className="text-sm font-medium text-gray-700 dark:text-gray-200">Generated Content</h4>
+                                    <button
+                                        onClick={handleCopyAppResult}
+                                        className="inline-flex items-center px-3 py-1.5 border border-gray-300 dark:border-gray-500 shadow-sm text-xs font-medium rounded text-gray-700 dark:text-gray-300 bg-white dark:bg-gray-700 hover:bg-gray-50 dark:hover:bg-gray-600 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500"
+                                    >
+                                        Copy Text
+                                    </button>
+                                </div>
+                                <div className="p-6 prose prose-sm max-w-none text-gray-800 dark:text-gray-200 whitespace-pre-wrap leading-relaxed">
+                                    {appModeResult}
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                ) : (
+                    // Chat Mode Content
+                    <div className="bg-white dark:bg-gray-800 shadow rounded-lg p-6 sm:p-8 space-y-8 transition-colors duration-200 animate-fadeIn">
+                        <div className="flex justify-between items-center border-b border-gray-200 dark:border-gray-700 pb-4">
+                            <h3 className="text-lg font-medium text-gray-900 dark:text-white">AI Chat (Performance Test)</h3>
+                            <div className="text-sm text-gray-500 dark:text-gray-400">
+                                Test response speed for {activeProvider}
+                            </div>
+                        </div>
+                        
+                        <div className="space-y-4">
+                            <div>
+                                <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">Your Message</label>
+                                <textarea
+                                    rows={4}
+                                    className="block w-full rounded-md border-gray-300 dark:border-gray-600 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 sm:text-sm border p-2 bg-white dark:bg-gray-700 text-gray-900 dark:text-white placeholder-gray-400 dark:placeholder-gray-500"
+                                    placeholder="Ask anything..."
+                                    value={chatMessage}
+                                    onChange={(e) => setChatMessage(e.target.value)}
+                                />
+                            </div>
+                            
+                            <div className="flex justify-end">
+                                <button
+                                    onClick={handleChatSubmit}
+                                    disabled={chatLoading || !chatMessage.trim()}
+                                    className={`px-6 py-2 border border-transparent text-base font-medium rounded-md shadow-sm text-white transition-all duration-200 ${chatLoading || !chatMessage.trim() ? 'bg-indigo-400 dark:bg-indigo-500 cursor-not-allowed' : 'bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-600 dark:hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500'}`}
+                                >
+                                    {chatLoading ? (
+                                        <>
+                                            <svg className="animate-spin -ml-1 mr-2 h-4 w-4 text-white inline-block" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                                                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                                                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                                            </svg>
+                                            Sending...
+                                        </>
+                                    ) : 'Send Message'}
+                                </button>
+                            </div>
+
+                            {chatError && (
+                                <div className="bg-red-50 dark:bg-red-900/30 border-l-4 border-red-400 p-4 rounded-md animate-fadeIn">
+                                    <p className="text-sm text-red-700 dark:text-red-400">{chatError}</p>
+                                </div>
+                            )}
+
+                            {(chatReply || chatResponseTime !== null) && (
+                                <div className="mt-6 bg-gray-50 dark:bg-gray-700/50 rounded-lg border border-gray-200 dark:border-gray-600 shadow-sm overflow-hidden animate-fadeIn">
+                                    <div className="px-4 py-3 bg-gray-100 dark:bg-gray-600 border-b border-gray-200 dark:border-gray-500 flex justify-between items-center">
+                                        <h4 className="text-sm font-medium text-gray-700 dark:text-gray-200">AI Response</h4>
+                                        {chatResponseTime !== null && (
+                                            <span className={`text-xs font-bold px-2 py-1 rounded ${
+                                                chatResponseTime < 1000 ? 'bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200' :
+                                                chatResponseTime < 3000 ? 'bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200' :
+                                                'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200'
+                                            }`}>
+                                                Time: {chatResponseTime} ms
+                                            </span>
+                                        )}
+                                    </div>
+                                    <div className="p-6 prose prose-sm max-w-none text-gray-800 dark:text-gray-200 whitespace-pre-wrap leading-relaxed">
+                                        {chatReply}
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+                    </div>
                 )}
 
                 {/* Bulk Generate Button (Only for Structured Mode) */}
                 {mode === 'structured' && questions.length > 0 && (
                     <div className="flex flex-col items-center space-y-4 animate-fadeIn py-4">
+                        
+                        {/* Optimization Toggle */}
+                        <div className="flex flex-col space-y-2 mb-2">
+                            <div className="flex items-center space-x-2">
+                                <button 
+                                    onClick={() => setUseContextCache(!useContextCache)}
+                                    className={`relative inline-flex flex-shrink-0 h-6 w-11 border-2 border-transparent rounded-full cursor-pointer transition-colors ease-in-out duration-200 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 ${useContextCache ? 'bg-indigo-600' : 'bg-gray-200 dark:bg-gray-700'}`}
+                                >
+                                    <span className="sr-only">Use Optimized Mode</span>
+                                    <span
+                                        aria-hidden="true"
+                                        className={`${useContextCache ? 'translate-x-5' : 'translate-x-0'} pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow transform ring-0 transition ease-in-out duration-200`}
+                                    />
+                                </button>
+                                <span className="text-sm font-medium text-gray-700 dark:text-gray-300">
+                                    Optimized Mode (Faster, Reduces Context)
+                                </span>
+                            </div>
+
+                            <div className="flex items-center space-x-2">
+                                <button 
+                                    onClick={() => setEnableTextTrimmer(!enableTextTrimmer)}
+                                    className={`relative inline-flex flex-shrink-0 h-6 w-11 border-2 border-transparent rounded-full cursor-pointer transition-colors ease-in-out duration-200 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-green-500 ${enableTextTrimmer ? 'bg-green-600' : 'bg-gray-200 dark:bg-gray-700'}`}
+                                >
+                                    <span className="sr-only">Enable Text Trimmer</span>
+                                    <span
+                                        aria-hidden="true"
+                                        className={`${enableTextTrimmer ? 'translate-x-5' : 'translate-x-0'} pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow transform ring-0 transition ease-in-out duration-200`}
+                                    />
+                                </button>
+                                <span className="text-sm font-medium text-gray-700 dark:text-gray-300">
+                                    Text Trimmer (Saves Tokens, Removes Junk)
+                                </span>
+                            </div>
+                        </div>
+
                         <div className="flex space-x-4">
                             <button
                                 onClick={handleBulkGenerate}

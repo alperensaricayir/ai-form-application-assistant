@@ -1,7 +1,10 @@
 using ErasmusAi.Api.Data;
 using ErasmusAi.Api.Services.AI;
 using ErasmusAi.Api.Services.AI.Interfaces;
+using ErasmusAi.Api.Services.AI.Internal;
 using ErasmusAi.Api.Services.AI.Providers;
+using ErasmusAi.Api.Services.Security;
+using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -17,7 +20,7 @@ builder.Services.AddCors(options =>
     options.AddPolicy("AllowViteApp",
         policy =>
         {
-            policy.WithOrigins("http://localhost:5173")
+            policy.WithOrigins("http://localhost:5173", "http://localhost:5174")
                   .AllowAnyHeader()
                   .AllowAnyMethod();
         });
@@ -28,28 +31,28 @@ builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseSqlite(builder.Configuration.GetConnectionString("DefaultConnection")));
 
 // Configure AI Provider
-builder.Services.AddHttpClient();
+builder.Services.AddHttpClient(); // Registers IHttpClientFactory
 builder.Services.AddScoped<AIService>();
 builder.Services.AddScoped<PromptBuilderService>();
 builder.Services.AddScoped<ResponseFormatterService>();
 builder.Services.AddScoped<FormAnalysisService>();
+builder.Services.AddScoped<ContextReducer>();
+builder.Services.AddScoped<SmartContextReducerService>();
 
-var aiProvider = builder.Configuration["AI:Provider"];
+// Security & Config Services (Singleton for runtime config)
+builder.Services.AddSingleton<EncryptedKeyStore>();
+builder.Services.AddSingleton<ProviderConfigService>();
 
-// Dynamic Provider Resolution
-builder.Services.AddScoped<IAIProvider>(sp =>
-{
-    var httpClientFactory = sp.GetRequiredService<IHttpClientFactory>();
-    var config = sp.GetRequiredService<IConfiguration>();
-    
-    return aiProvider?.ToLower() switch
-    {
-        "mock" => new MockProvider(),
-        "openai" => new OpenAIProvider(httpClientFactory.CreateClient(), config),
-        "ollama" => new OllamaProvider(httpClientFactory.CreateClient(), config),
-        _ => throw new InvalidOperationException($"Unknown AI Provider: {aiProvider}")
-    };
-});
+// Register Concrete Providers using AddHttpClient to inject HttpClient automatically
+builder.Services.AddScoped<MockProvider>();
+builder.Services.AddHttpClient<OllamaProvider>();
+builder.Services.AddHttpClient<GeminiProvider>();
+builder.Services.AddHttpClient<GroqProvider>();
+builder.Services.AddHttpClient<HuggingFaceProvider>();
+builder.Services.AddHttpClient<OpenAIProvider>();
+
+// Register Dynamic Provider as the main IAIProvider
+builder.Services.AddScoped<IAIProvider, DynamicAIProvider>();
 
 var app = builder.Build();
 
@@ -60,7 +63,26 @@ if (app.Environment.IsDevelopment())
     app.UseSwaggerUI();
 }
 
-app.UseHttpsRedirection();
+app.UseExceptionHandler(errorApp =>
+{
+    errorApp.Run(async context =>
+    {
+        var exception = context.Features.Get<IExceptionHandlerPathFeature>()?.Error;
+        context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+        context.Response.ContentType = "application/json";
+
+        await context.Response.WriteAsJsonAsync(new
+        {
+            success = false,
+            error = exception?.Message ?? "An unhandled error occurred"
+        });
+    });
+});
+
+if (!app.Environment.IsDevelopment())
+{
+    app.UseHttpsRedirection();
+}
 app.UseAuthorization();
 
 app.UseCors("AllowViteApp");
