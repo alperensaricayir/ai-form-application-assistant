@@ -39,7 +39,7 @@ export function splitQuestions(text: string): string[] {
             .filter(part => part.length > 10); // Filter out tiny fragments
         
         // Re-add question mark to the end of each part except the last one if it didn't have one
-        const reconstructed = questionParts.map((part, index) => {
+        const reconstructed = questionParts.map((part) => {
              // If original text had a question mark at this split point, add it back
              // Ideally we should keep the delimiter, but split removes it.
              // For simplicity, we append '?' to all parts that are actual questions.

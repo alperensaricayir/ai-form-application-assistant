@@ -19,6 +19,7 @@ interface GeneratedQuestion {
     loading: boolean;
     error: string | null;
     usedFallback?: boolean; // Track if fallback was used
+    trimmedContext?: string; // New field for reduced context
 }
 
 const DEFAULT_CV = `YOUR NAME
@@ -55,6 +56,8 @@ const GeneratePage: React.FC = () => {
     const [mode, setMode] = useState<'structured' | 'quick' | 'application' | 'chat'>('structured');
     const [useContextCache, setUseContextCache] = useState(false);
     const [enableTextTrimmer, setEnableTextTrimmer] = useState(false);
+    const [useQuestionMode, setUseQuestionMode] = useState(false);
+    const [useAdvancedFormMode, setUseAdvancedFormMode] = useState(false);
     const [quickInputText, setQuickInputText] = usePersistentState<string>('erasmus_ai_quick_input', '');
     
     // Chat Mode State
@@ -68,6 +71,7 @@ const GeneratePage: React.FC = () => {
     const [appModeCv, setAppModeCv] = usePersistentState<string>('erasmus_ai_app_cv', '');
     const [appModeProjectInfo, setAppModeProjectInfo] = usePersistentState<string>('erasmus_ai_app_project', '');
     const [appModeNotes, setAppModeNotes] = usePersistentState<string>('erasmus_ai_app_notes', '');
+    const [appModeAnswers, setAppModeAnswers] = useState<Array<{question: string, answer: string, trimmedContext?: string}> | null>(null);
     const [appModeResult, setAppModeResult] = useState<string | null>(null);
     type ApplicationGeneratingMode = 'answers' | 'motivation' | null;
     const [appModeGenerating, setAppModeGenerating] = useState<ApplicationGeneratingMode>(null);
@@ -105,6 +109,11 @@ const GeneratePage: React.FC = () => {
     const [isBulkGenerating, setIsBulkGenerating] = useState(false);
     const [bulkProgress, setBulkProgress] = useState<{ current: number; total: number } | null>(null);
 
+    // Trimmed Content State
+    const [trimmedCv, setTrimmedCv] = useState<string | null>(null);
+    const [trimmedProject, setTrimmedProject] = useState<string | null>(null);
+    const [trimmedForm, setTrimmedForm] = useState<string | null>(null);
+
     // Motivation Letter State
     const [motivationLetter, setMotivationLetter] = useState<string | null>(null);
     const [motivationLoading, setMotivationLoading] = useState(false);
@@ -116,8 +125,10 @@ const GeneratePage: React.FC = () => {
     const [llmTestStatus, setLlmTestStatus] = useState<{ loading: boolean; success: boolean | null; message: string | null }>({ loading: false, success: null, message: null });
     const [providerTestStatus, setProviderTestStatus] = useState<{ loading: boolean; success: boolean | null; message: string | null }>({ loading: false, success: null, message: null });
     const [activeProvider, setActiveProvider] = useState<ProviderType>('Unknown');
+    const [apiKeyConfigured, setApiKeyConfigured] = useState(false);
+    const [providerOffline, setProviderOffline] = useState(false);
 
-    const isOllama = activeProvider === 'Ollama';
+    const isLocalProvider = activeProvider === 'Ollama';
 
     type ModelStatusResponse = { status: string; provider: ProviderType; model: string };
 
@@ -185,8 +196,18 @@ const GeneratePage: React.FC = () => {
             setModelLoading(true);
             try {
                 const status = await getProviderStatus();
-                setActiveProvider(status.provider);
-                setActiveModel(status.model);
+                console.log("Provider status:", status);
+                
+                if (status.status === 'ERROR' || status.provider === 'error' || status.provider === 'Unknown') {
+                    console.error("Provider status returned error or unknown state.");
+                    setProviderOffline(true);
+                    // Keep previous activeProvider or default if needed, but UI will show OFFLINE
+                } else {
+                    setProviderOffline(false);
+                    setActiveProvider(status.provider);
+                    setActiveModel(status.model);
+                    setApiKeyConfigured(status.apiKeyConfigured);
+                }
 
                 if (status.provider === 'Ollama' && isHeavyOllamaModel(status.model)) {
                     console.warn('Heavy model selected — may cause timeout.');
@@ -198,15 +219,17 @@ const GeneratePage: React.FC = () => {
                 const hasModel = models.some(m => m.id === status.model);
                 const needsDefault = !status.model || status.model === 'Unknown' || !hasModel;
 
-                if (needsDefault && models.length > 0 && status.provider !== 'Unknown') {
+                if (needsDefault && models.length > 0 && status.provider !== 'Unknown' && status.provider !== 'error' && status.provider === 'Ollama') {
                     await postAdminSetModel(models[0].id);
                     const refreshed = await getProviderStatus();
                     setActiveProvider(refreshed.provider);
                     setActiveModel(refreshed.model);
+                    setApiKeyConfigured(refreshed.apiKeyConfigured);
                 }
 
             } catch (err) {
                 console.error("Failed to fetch models", err);
+                setProviderOffline(true);
                 setModelError("Model list unavailable");
             } finally {
                 setModelLoading(false);
@@ -253,8 +276,9 @@ const GeneratePage: React.FC = () => {
             
             if (result.applicationType) setApplicationType(result.applicationType);
             if (result.programTopic) setProgramTopic(result.programTopic);
-            if (result.suggestedNotes) {
-                setAdditionalNotes(prev => prev ? `${prev}\n\n${result.suggestedNotes}` : result.suggestedNotes);
+            const notes = result.suggestedNotes;
+            if (typeof notes === 'string' && notes.trim()) {
+                setAdditionalNotes(prev => (prev ? `${prev}\n\n${notes}` : notes));
             }
         } catch (err: any) {
             setAnalysisError(err.message || 'Failed to analyze form');
@@ -301,10 +325,19 @@ const GeneratePage: React.FC = () => {
             };
 
         try {
-            const answer = await generateAnswer(requestData);
+            const result = await generateAnswer(requestData);
             setQuestions(prev => prev.map(q => 
-                q.id === question.id ? { ...q, answer, loading: false, usedFallback: isFallback } : q
+                q.id === question.id ? { 
+                    ...q, 
+                    answer: result.answer, 
+                    loading: false, 
+                    usedFallback: isFallback,
+                    trimmedContext: result.debug?.trimmedContexts?.[0]?.trimmedContext
+                } : q
             ));
+            if (result.trimmedCv) setTrimmedCv(result.trimmedCv);
+            if (result.trimmedProject) setTrimmedProject(result.trimmedProject);
+            if (result.trimmedForm) setTrimmedForm(result.trimmedForm);
         } catch (err: any) {
             setQuestions(prev => prev.map(q => 
                 q.id === question.id ? { ...q, error: err.message || 'Failed to generate', loading: false } : q
@@ -360,10 +393,28 @@ const GeneratePage: React.FC = () => {
             };
 
             try {
-                const answer = await generateAnswer(requestData);
-                setQuestions(prev => prev.map(q => 
-                    q.id === question.id ? { ...q, answer, loading: false } : q
-                ));
+                const result = await generateAnswer(requestData);
+                setQuestions(prev => prev.map(q => {
+                    // Match result debug context if available
+                    // Since bulk generation handles multiple questions, we need to map debug contexts by index?
+                    // But here we are iterating and calling generateAnswer for EACH question individually unless backend supports true batching.
+                    // Wait, the backend supports batching but this frontend loop calls generateAnswer one by one?
+                    // Ah, the loop iterates: `const requestData ... await generateAnswer(requestData)`.
+                    // So each call is a single question call.
+                    
+                    if (q.id === question.id) {
+                        return { 
+                            ...q, 
+                            answer: result.answer, 
+                            loading: false,
+                            trimmedContext: result.debug?.trimmedContexts?.[0]?.trimmedContext
+                        };
+                    }
+                    return q;
+                }));
+                if (result.trimmedCv) setTrimmedCv(result.trimmedCv);
+                if (result.trimmedProject) setTrimmedProject(result.trimmedProject);
+                if (result.trimmedForm) setTrimmedForm(result.trimmedForm);
             } catch (err: any) {
                 setQuestions(prev => prev.map(q => 
                     q.id === question.id ? { ...q, error: err.message || 'Failed', loading: false } : q
@@ -420,9 +471,17 @@ const GeneratePage: React.FC = () => {
                     enableTextTrimmer,
                 };
 
-                const answer = await generateAnswer(requestData);
+                const result = await generateAnswer(requestData);
                 
-                setQuestions(prev => prev.map(q => q.id === questionObj.id ? { ...q, answer, loading: false } : q));
+                setQuestions(prev => prev.map(q => q.id === questionObj.id ? { 
+                    ...q, 
+                    answer: result.answer, 
+                    loading: false,
+                    trimmedContext: result.debug?.trimmedContexts?.[0]?.trimmedContext
+                } : q));
+                if (result.trimmedCv) setTrimmedCv(result.trimmedCv);
+                if (result.trimmedProject) setTrimmedProject(result.trimmedProject);
+                if (result.trimmedForm) setTrimmedForm(result.trimmedForm);
             } catch (err: any) {
                 setQuestions(prev => prev.map(q => q.id === questionObj.id ? { ...q, error: err.message || 'Failed', loading: false } : q));
             }
@@ -447,6 +506,7 @@ const GeneratePage: React.FC = () => {
         setAppModeGenerating(isMotivationLetter ? 'motivation' : 'answers');
         setAppModeError(null);
         setAppModeResult(null);
+        setAppModeAnswers(null);
 
         const requestData: AnswerGenerationRequest = {
             cvContent: appModeCv,
@@ -457,12 +517,27 @@ const GeneratePage: React.FC = () => {
             
             applicationContent: appModeProjectInfo,
             isMotivationLetter: isMotivationLetter,
+            useQuestionMode: isMotivationLetter ? false : useQuestionMode,
+            useAdvancedFormMode: isMotivationLetter ? false : useAdvancedFormMode,
             enableTextTrimmer
         };
 
         try {
             const result = await generateAnswer(requestData);
-            setAppModeResult(result);
+            setAppModeResult(result.answer);
+            
+            // If we have structured answers, map trimmed context to them
+            if (result.answers && result.answers.length > 0 && !isMotivationLetter) {
+                 const answersWithContext = result.answers.map((a, index) => ({
+                     ...a,
+                     trimmedContext: result.debug?.trimmedContexts?.[index]?.trimmedContext
+                 }));
+                 setAppModeAnswers(answersWithContext);
+            }
+            
+            if (result.trimmedCv) setTrimmedCv(result.trimmedCv);
+            if (result.trimmedProject) setTrimmedProject(result.trimmedProject);
+            // Form is usually empty in this mode or same as Project
         } catch (err: unknown) {
             const message = err instanceof Error ? err.message : 'Failed to generate content';
             setAppModeError(message);
@@ -514,12 +589,6 @@ const GeneratePage: React.FC = () => {
         }
     };
 
-    const handleCopyAnswer = (text: string | null) => {
-        if (text) {
-            navigator.clipboard.writeText(text);
-        }
-    };
-
     const handleCopyAllAnswers = () => {
         const allText = questions
             .filter(q => q.answer)
@@ -557,7 +626,9 @@ const GeneratePage: React.FC = () => {
 
         try {
             const result = await generateAnswer(requestData);
-            setMotivationLetter(result);
+            setMotivationLetter(result.answer);
+            if (result.trimmedCv) setTrimmedCv(result.trimmedCv);
+            if (result.trimmedProject) setTrimmedProject(result.trimmedProject);
         } catch (err: any) {
             setMotivationError(err.message || 'Failed to generate motivation letter');
         } finally {
@@ -610,15 +681,28 @@ const GeneratePage: React.FC = () => {
                 <div className="flex flex-wrap items-center justify-end gap-2 sm:gap-4">
                     {/* Active Provider Badge */}
                     <div className={`px-2 py-1 rounded uppercase tracking-wide border ${
+                        providerOffline ? 'bg-red-100 text-red-800 border-red-200 dark:bg-red-900 dark:text-red-200' :
                         activeProvider === 'Groq' ? 'bg-orange-100 text-orange-800 border-orange-200 dark:bg-orange-900 dark:text-orange-200' :
                         activeProvider === 'Ollama' ? 'bg-blue-100 text-blue-800 border-blue-200 dark:bg-blue-900 dark:text-blue-200' :
+                        activeProvider === 'Gemini' ? 'bg-purple-100 text-purple-800 border-purple-200 dark:bg-purple-900 dark:text-purple-200' :
+                        activeProvider === 'HuggingFace' ? 'bg-yellow-100 text-yellow-800 border-yellow-200 dark:bg-yellow-900 dark:text-yellow-200' :
+                        activeProvider === 'OpenAI' ? 'bg-green-100 text-green-800 border-green-200 dark:bg-green-900 dark:text-green-200' :
                         'bg-gray-100 text-gray-800 border-gray-200 dark:bg-gray-700 dark:text-gray-300'
                     }`}>
                         <div className="text-xs font-bold">
-                            ACTIVE PROVIDER: {activeProvider.toUpperCase()}
+                            ACTIVE PROVIDER: {providerOffline ? 'OFFLINE' : activeProvider.toUpperCase()}
                         </div>
                         <div className="text-sm opacity-70 mt-1 normal-case">
-                            Active Model: {activeModel || 'Unknown'}
+                            {providerOffline ? 'Backend Unreachable' : (
+                                <>
+                                    <div>Model: {activeModel || 'Unknown'}</div>
+                                    {!isLocalProvider && (
+                                        <div className="mt-0.5 font-semibold">
+                                            API Key: {apiKeyConfigured ? 'CONFIGURED ✅' : 'NOT SET ❌'}
+                                        </div>
+                                    )}
+                                </>
+                            )}
                         </div>
                     </div>
 
@@ -646,10 +730,10 @@ const GeneratePage: React.FC = () => {
                     <div className="flex items-center space-x-2">
                         <button
                             onClick={handleLlmTest}
-                            disabled={llmTestStatus.loading || !isOllama}
-                            title={!isOllama ? 'Available only for Ollama' : ''}
+                            disabled={llmTestStatus.loading || !isLocalProvider}
+                            title={!isLocalProvider ? 'Available only for Ollama' : ''}
                             className={`px-3 py-1 text-xs font-medium rounded border transition-colors ${
-                                !isOllama ? 'opacity-50 cursor-not-allowed bg-gray-100 text-gray-400 border-gray-200 dark:bg-gray-800 dark:text-gray-600' :
+                                !isLocalProvider ? 'opacity-50 cursor-not-allowed bg-gray-100 text-gray-400 border-gray-200 dark:bg-gray-800 dark:text-gray-600' :
                                 llmTestStatus.success === true ? 'bg-green-100 text-green-800 border-green-200 dark:bg-green-900 dark:text-green-200 dark:border-green-800' : 
                                 llmTestStatus.success === false ? 'bg-red-100 text-red-800 border-red-200 dark:bg-red-900 dark:text-red-200 dark:border-red-800' : 
                                 'bg-white text-gray-600 border-gray-300 hover:bg-gray-50 dark:bg-gray-800 dark:text-gray-300 dark:border-gray-600 dark:hover:bg-gray-700'
@@ -687,31 +771,33 @@ const GeneratePage: React.FC = () => {
                     </button>
                     
                     {/* Model Selector */}
-                    <div className="relative">
-                        <select
-                            value={activeModel}
-                            onChange={(e) => void handleModelChange(e.target.value)}
-                            disabled={modelLoading || availableModels.length === 0}
-                            className="appearance-none bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 py-1 pl-3 pr-8 rounded text-xs font-medium focus:outline-none focus:ring-1 focus:ring-indigo-500 focus:border-indigo-500"
-                        >
-                            {modelLoading ? (
-                                <option>Loading models...</option>
-                            ) : modelError ? (
-                                <option>Offline</option>
-                            ) : (
-                                availableModels.map((m) => (
-                                    <option key={m.id} value={m.id}>
-                                        {m.name}
-                                    </option>
-                                ))
-                            )}
-                        </select>
-                        <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center px-2 text-gray-700 dark:text-gray-300">
-                            <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7" />
-                            </svg>
+                    {isLocalProvider && (
+                        <div className="relative">
+                            <select
+                                value={activeModel}
+                                onChange={(e) => void handleModelChange(e.target.value)}
+                                disabled={modelLoading || availableModels.length === 0}
+                                className="appearance-none bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 py-1 pl-3 pr-8 rounded text-xs font-medium focus:outline-none focus:ring-1 focus:ring-indigo-500 focus:border-indigo-500"
+                            >
+                                {modelLoading ? (
+                                    <option>Loading models...</option>
+                                ) : modelError ? (
+                                    <option>Offline</option>
+                                ) : (
+                                    availableModels.map((m) => (
+                                        <option key={m.id} value={m.id}>
+                                            {m.name}
+                                        </option>
+                                    ))
+                                )}
+                            </select>
+                            <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center px-2 text-gray-700 dark:text-gray-300">
+                                <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7" />
+                                </svg>
+                            </div>
                         </div>
-                    </div>
+                    )}
 
                     {/* Dark Mode Toggle */}
                     <button
@@ -1155,8 +1241,45 @@ const GeneratePage: React.FC = () => {
                     // Application Mode Content
                     <div className="bg-white dark:bg-gray-800 shadow rounded-lg p-6 sm:p-8 space-y-8 transition-colors duration-200 animate-fadeIn">
                         
-                        {/* Text Trimmer Toggle for Application Mode */}
-                         <div className="flex justify-end">
+                        {/* Text Trimmer & Question Mode Toggle for Application Mode */}
+                         <div className="flex justify-end space-x-6">
+                            {/* Advanced Form Mode Toggle */}
+                            <div className="flex items-center space-x-2">
+                                <span className="text-sm font-medium text-gray-700 dark:text-gray-300">
+                                    Advanced Form
+                                </span>
+                                <button 
+                                    onClick={() => setUseAdvancedFormMode(!useAdvancedFormMode)}
+                                    className={`relative inline-flex flex-shrink-0 h-6 w-11 border-2 border-transparent rounded-full cursor-pointer transition-colors ease-in-out duration-200 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-pink-500 ${useAdvancedFormMode ? 'bg-pink-600' : 'bg-gray-200 dark:bg-gray-700'}`}
+                                    title="Enable advanced extraction for forms without question marks (Name, Email, etc.)"
+                                >
+                                    <span className="sr-only">Enable Advanced Form Mode</span>
+                                    <span
+                                        aria-hidden="true"
+                                        className={`${useAdvancedFormMode ? 'translate-x-5' : 'translate-x-0'} pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow transform ring-0 transition ease-in-out duration-200`}
+                                    />
+                                </button>
+                            </div>
+
+                            {/* Question Mode Toggle */}
+                            <div className="flex items-center space-x-2">
+                                <span className="text-sm font-medium text-gray-700 dark:text-gray-300">
+                                    Question Mode
+                                </span>
+                                <button 
+                                    onClick={() => setUseQuestionMode(!useQuestionMode)}
+                                    className={`relative inline-flex flex-shrink-0 h-6 w-11 border-2 border-transparent rounded-full cursor-pointer transition-colors ease-in-out duration-200 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 ${useQuestionMode ? 'bg-indigo-600' : 'bg-gray-200 dark:bg-gray-700'}`}
+                                    title="Switch to strictly extracting and answering questions (Q1... Answer...)"
+                                >
+                                    <span className="sr-only">Enable Question Mode</span>
+                                    <span
+                                        aria-hidden="true"
+                                        className={`${useQuestionMode ? 'translate-x-5' : 'translate-x-0'} pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow transform ring-0 transition ease-in-out duration-200`}
+                                    />
+                                </button>
+                            </div>
+
+                            {/* Text Trimmer Toggle */}
                             <div className="flex items-center space-x-2">
                                 <span className="text-sm font-medium text-gray-700 dark:text-gray-300">
                                     Text Trimmer
@@ -1243,7 +1366,26 @@ const GeneratePage: React.FC = () => {
                         )}
 
                         {/* Result Display */}
-                        {appModeResult && (
+                        {appModeAnswers && useQuestionMode ? (
+                            <div className="space-y-6 animate-fadeIn mt-8">
+                                <h4 className="text-lg font-medium text-gray-900 dark:text-white border-b pb-2 border-gray-200 dark:border-gray-700">
+                                    Generated Answers ({appModeAnswers.length})
+                                </h4>
+                                {appModeAnswers.map((item, idx) => (
+                                    <QuestionCard
+                                        key={idx}
+                                        index={idx}
+                                        question={item.question}
+                                        answer={item.answer}
+                                        loading={false}
+                                        error={null}
+                                        onGenerate={() => {}} // No regeneration for now
+                                        trimmedContext={item.trimmedContext}
+                                        readOnly={true} // New prop to hide generate button
+                                    />
+                                ))}
+                            </div>
+                        ) : appModeResult && (
                             <div className="mt-6 bg-gray-50 dark:bg-gray-700/50 rounded-lg border border-gray-200 dark:border-gray-600 shadow-sm overflow-hidden animate-fadeIn">
                                 <div className="px-4 py-3 bg-gray-100 dark:bg-gray-600 border-b border-gray-200 dark:border-gray-500 flex justify-between items-center">
                                     <h4 className="text-sm font-medium text-gray-700 dark:text-gray-200">Generated Content</h4>
@@ -1392,6 +1534,61 @@ const GeneratePage: React.FC = () => {
                     </div>
                 )}
 
+                {/* Trimmed Content Display (Read Only) */}
+                {(trimmedCv || trimmedProject || trimmedForm) && enableTextTrimmer && (
+                    <div className="bg-white dark:bg-gray-800 shadow rounded-lg p-6 space-y-6 transition-colors duration-200 animate-fadeIn border border-indigo-100 dark:border-indigo-900">
+                        <div className="flex items-center justify-between border-b border-gray-200 dark:border-gray-700 pb-2">
+                            <h3 className="text-lg font-medium text-indigo-700 dark:text-indigo-300">
+                                ✂️ Smart Context Reducer Output
+                            </h3>
+                            <button 
+                                onClick={() => { setTrimmedCv(null); setTrimmedProject(null); setTrimmedForm(null); }}
+                                className="text-xs text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
+                            >
+                                Clear
+                            </button>
+                        </div>
+                        
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+                            {trimmedCv && (
+                                <div className="space-y-2">
+                                    <label className="block text-xs font-bold text-gray-500 uppercase tracking-wide">Trimmed CV ({trimmedCv.length} chars)</label>
+                                    <textarea
+                                        readOnly
+                                        rows={6}
+                                        className="block w-full rounded-md border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-gray-600 dark:text-gray-400 text-xs font-mono p-2 resize-none"
+                                        value={trimmedCv}
+                                    />
+                                </div>
+                            )}
+                            
+                            {trimmedProject && (
+                                <div className="space-y-2">
+                                    <label className="block text-xs font-bold text-gray-500 uppercase tracking-wide">Trimmed Project ({trimmedProject.length} chars)</label>
+                                    <textarea
+                                        readOnly
+                                        rows={6}
+                                        className="block w-full rounded-md border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-gray-600 dark:text-gray-400 text-xs font-mono p-2 resize-none"
+                                        value={trimmedProject}
+                                    />
+                                </div>
+                            )}
+
+                            {trimmedForm && (
+                                <div className="space-y-2">
+                                    <label className="block text-xs font-bold text-gray-500 uppercase tracking-wide">Extracted Questions ({trimmedForm.length} chars)</label>
+                                    <textarea
+                                        readOnly
+                                        rows={6}
+                                        className="block w-full rounded-md border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-gray-600 dark:text-gray-400 text-xs font-mono p-2 resize-none"
+                                        value={trimmedForm}
+                                    />
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                )}
+
                 {/* Questions List (Visible in Both Modes) */}
                 <div className="space-y-6">
                     {questions.map((q, index) => (
@@ -1403,6 +1600,7 @@ const GeneratePage: React.FC = () => {
                             loading={q.loading}
                             error={q.error}
                             onGenerate={() => handleGenerateAnswer(q.id)}
+                            trimmedContext={q.trimmedContext}
                         />
                     ))}
                 </div>

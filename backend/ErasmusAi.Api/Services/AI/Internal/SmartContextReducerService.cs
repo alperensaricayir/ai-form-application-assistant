@@ -61,5 +61,51 @@ OUTPUT (Condensed Version):";
                 return content;
             }
         }
+        public async Task<string> ReduceForSpecificQuestion(string fullContext, string question)
+        {
+            if (string.IsNullOrWhiteSpace(fullContext)) return string.Empty;
+
+            Console.WriteLine($"[SmartContextReducer] Trimming for question: {question}");
+
+            var reductionPrompt = $@"
+You are an expert context reducer.
+Your goal is to extract ONLY the information from the provided context that is relevant to answering the specific question below.
+
+QUESTION:
+{question}
+
+INSTRUCTIONS:
+1. Keep only the parts relevant to this specific question.
+2. Remove navigation text, unrelated sections, repeated information, legal warnings, and footer text.
+3. If the context contains the answer or relevant experience, keep it.
+4. If the context contains the specific question itself, keep the surrounding details.
+
+CONTEXT:
+================
+{fullContext.Substring(0, Math.Min(fullContext.Length, 15000))}
+================
+
+OUTPUT (Reduced Context):";
+
+            try
+            {
+                // Use the provider to generate the reduced context
+                var reduced = await _aiProvider.GenerateAsync(reductionPrompt);
+                
+                if (string.IsNullOrWhiteSpace(reduced)) 
+                {
+                    Console.WriteLine("[SmartContextReducer] Reduction returned empty. Using original.");
+                    return fullContext;
+                }
+
+                Console.WriteLine($"[SmartContextReducer] Reduced context size: {fullContext.Length} -> {reduced.Length}");
+                return reduced;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[SmartContextReducer] Reduction failed: {ex.Message}");
+                return fullContext;
+            }
+        }
     }
 }

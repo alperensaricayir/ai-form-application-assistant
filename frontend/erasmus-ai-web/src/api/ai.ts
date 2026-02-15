@@ -10,7 +10,7 @@ const apiClient = axios.create({
     },
 });
 
-export type ProviderType = 'Ollama' | 'Groq' | 'Unknown';
+export type ProviderType = 'Ollama' | 'Groq' | 'HuggingFace' | 'Gemini' | 'OpenAI' | 'Unknown';
 
 export interface ModelOption {
     id: string;
@@ -21,6 +21,7 @@ export interface ProviderStatus {
     status: string;
     provider: ProviderType;
     model: string;
+    apiKeyConfigured: boolean;
 }
 
 export interface ModelStatus {
@@ -34,15 +35,71 @@ function normalizeProvider(raw: unknown): ProviderType {
     const v = raw.trim().toLowerCase();
     if (v === 'ollama') return 'Ollama';
     if (v === 'groq') return 'Groq';
+    if (v === 'huggingface') return 'HuggingFace';
+    if (v === 'gemini') return 'Gemini';
+    if (v === 'openai') return 'OpenAI';
     return 'Unknown';
 }
 
-export async function generateAnswer(data: AnswerGenerationRequest): Promise<string> {
+export async function getAiProviders(): Promise<string[]> {
     try {
-        const response = await apiClient.post<{ success: boolean; data?: string; error?: string }>('/api/ai/generate', data);
-        if (response.data?.success === true && typeof response.data.data === 'string') {
-            return response.data.data;
+        const response = await apiClient.get<string[]>('/api/ai/providers');
+        if (response.status === 200 && Array.isArray(response.data)) {
+            return response.data;
         }
+        return [];
+    } catch (error) {
+        console.error("Failed to fetch providers:", error);
+        return [];
+    }
+}
+
+export interface GenerateResponse {
+    answer: string;
+    answers?: Array<{
+        question: string;
+        answer: string;
+    }>;
+    trimmedCv?: string;
+    trimmedProject?: string;
+    trimmedForm?: string;
+    debug?: {
+        trimmedContexts?: Array<{
+            index: number;
+            question: string;
+            trimmedContext: string;
+        }>;
+    };
+}
+
+export async function generateAnswer(data: AnswerGenerationRequest): Promise<GenerateResponse> {
+    try {
+        const response = await apiClient.post<any>('/api/ai/generate', data);
+        
+        if (response.data?.success === true) {
+            let answer = '';
+            
+            // Handle "answers" array format (current backend)
+            if (Array.isArray(response.data.answers) && response.data.answers.length > 0) {
+                answer = response.data.answers.map((a: any) => 
+                    response.data.answers.length > 1 ? `Q: ${a.question}\n\n${a.answer}` : a.answer
+                ).join('\n\n-------------------\n\n');
+            } 
+            // Handle legacy "data" string format
+            else if (typeof response.data.data === 'string') {
+                answer = response.data.data;
+            }
+
+            return {
+                answer,
+                answers: response.data.answers, // Pass through the raw array
+                trimmedCv: response.data.trimmedCv,
+                trimmedProject: response.data.trimmedProject,
+                trimmedForm: response.data.trimmedForm,
+                debug: response.data.debug
+            };
+        }
+        
         throw new Error(response.data?.error || 'Failed to generate answer');
     } catch (error) {
         if (axios.isAxiosError(error)) {
@@ -77,17 +134,18 @@ export async function getProviderStatus(): Promise<ProviderStatus> {
 
         const json = (await res.json()) as unknown;
         if (json && typeof json === 'object') {
-            const obj = json as { status?: unknown; provider?: unknown; activeProvider?: unknown; model?: unknown };
+            const obj = json as { status?: unknown; provider?: unknown; activeProvider?: unknown; model?: unknown; apiKeyConfigured?: unknown };
             const providerRaw = obj.provider ?? obj.activeProvider;
             const provider = normalizeProvider(providerRaw);
             const model = typeof obj.model === 'string' ? obj.model : '';
             const status = typeof obj.status === 'string' ? obj.status : 'OK';
-            return { status, provider, model };
+            const apiKeyConfigured = obj.apiKeyConfigured === true;
+            return { status, provider, model, apiKeyConfigured };
         }
-        return { status: 'ERROR', provider: 'Unknown', model: '' };
+        return { status: 'ERROR', provider: 'Unknown', model: '', apiKeyConfigured: false };
     } catch (e) {
         console.error('Failed to fetch provider status', e);
-        return { status: 'ERROR', provider: 'Unknown', model: '' };
+        return { status: 'ERROR', provider: 'Unknown', model: '', apiKeyConfigured: false };
     }
 }
 
@@ -255,5 +313,6 @@ export async function getAvailableModels(): Promise<ModelOption[]> {
 
 // Deprecated: kept for compatibility if needed, but redirects to apiTest
 export async function testApi(prompt: string): Promise<string> {
+    void prompt;
     return apiTest();
 }

@@ -4,6 +4,8 @@ namespace ErasmusAi.Api.Services.AI.Providers
 {
     public class DynamicAIProvider : IAIProvider
     {
+        public static readonly string[] AvailableProviders = { "ollama", "groq", "huggingface", "gemini" };
+
         private readonly IServiceProvider _serviceProvider;
         private readonly ProviderConfigService _configService;
 
@@ -20,16 +22,12 @@ namespace ErasmusAi.Api.Services.AI.Providers
 
         public async Task<string> GenerateAsync(string prompt, string? modelName)
         {
-            var providerName = _configService.CurrentProvider;
-            
-            // Console Logging for Debugging
-            Console.WriteLine($"[DynamicAIProvider] Selecting Provider: {providerName}");
-            if (!string.IsNullOrEmpty(modelName))
-            {
-                Console.WriteLine($"[DynamicAIProvider] Requested Model: {modelName}");
-            }
+            var providerName = _configService.CurrentProvider?.Trim() ?? string.Empty;
+            var providerKey = providerName.ToLowerInvariant();
 
-            IAIProvider provider = providerName.ToLowerInvariant() switch
+            Console.WriteLine($"Using provider: {providerName}");
+
+            IAIProvider provider = providerKey switch
             {
                 "ollama" => _serviceProvider.GetRequiredService<OllamaProvider>(),
                 "gemini" => _serviceProvider.GetRequiredService<GeminiProvider>(),
@@ -37,28 +35,24 @@ namespace ErasmusAi.Api.Services.AI.Providers
                 "huggingface" => _serviceProvider.GetRequiredService<HuggingFaceProvider>(),
                 "openai" => _serviceProvider.GetRequiredService<OpenAIProvider>(),
                 "mock" => _serviceProvider.GetRequiredService<MockProvider>(),
-                _ => throw new InvalidOperationException($"Unknown provider: {providerName}")
+                _ => null
             };
 
-            var effectiveModel = modelName;
-            if (providerName.Trim().Equals("ollama", StringComparison.OrdinalIgnoreCase))
+            if (provider == null)
             {
-                if (string.IsNullOrWhiteSpace(effectiveModel))
-                {
-                    effectiveModel = _configService.GetModel("ollama");
-                }
+                Console.WriteLine($"Error: Unknown provider '{providerName}' requested.");
+                return $"Error: Unknown provider '{providerName}'. Please select a valid provider in Admin Panel.";
             }
 
-            if (providerName.Trim().Equals("groq", StringComparison.OrdinalIgnoreCase))
+            var effectiveModel = modelName;
+            if (string.IsNullOrWhiteSpace(effectiveModel))
             {
-                if (string.IsNullOrWhiteSpace(effectiveModel))
-                {
-                    effectiveModel = _configService.GetModel("groq");
-                }
-                if (string.Equals(effectiveModel, "llama3:8b", StringComparison.OrdinalIgnoreCase))
-                {
-                    effectiveModel = "llama-3.1-8b-instant";
-                }
+                effectiveModel = _configService.GetModel(providerKey);
+            }
+
+            if (providerKey == "groq" && string.Equals(effectiveModel, "llama3:8b", StringComparison.OrdinalIgnoreCase))
+            {
+                effectiveModel = "llama-3.1-8b-instant";
             }
 
             Console.WriteLine($"Using model: {(string.IsNullOrWhiteSpace(effectiveModel) ? "(default)" : effectiveModel)}");

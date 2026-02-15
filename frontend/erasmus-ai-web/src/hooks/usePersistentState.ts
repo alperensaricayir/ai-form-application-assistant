@@ -1,12 +1,8 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect } from 'react';
 import { usePersistence } from '../context/PersistenceContext';
 
 export function usePersistentState<T>(key: string, defaultValue: T): [T, React.Dispatch<React.SetStateAction<T>>] {
     const { isKeepTextEnabled } = usePersistence();
-    
-    // We use a ref to track if this is the initial mount to avoid overwriting state 
-    // when toggling memory ON/OFF later.
-    const isMounted = useRef(false);
 
     const [state, setState] = useState<T>(() => {
         if (isKeepTextEnabled) {

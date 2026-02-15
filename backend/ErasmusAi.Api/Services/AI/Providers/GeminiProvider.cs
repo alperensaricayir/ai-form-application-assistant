@@ -8,22 +8,41 @@ namespace ErasmusAi.Api.Services.AI.Providers
     {
         private readonly HttpClient _httpClient;
         private readonly ProviderConfigService _configService;
+        private readonly IConfiguration _configuration;
 
-        public GeminiProvider(HttpClient httpClient, ProviderConfigService configService)
+        public GeminiProvider(HttpClient httpClient, ProviderConfigService configService, IConfiguration configuration)
         {
             _httpClient = httpClient;
             _configService = configService;
+            _configuration = configuration;
         }
 
         public async Task<string> GenerateAsync(string prompt)
         {
-            var apiKey = _configService.GetApiKey("gemini");
-            if (string.IsNullOrEmpty(apiKey))
+            return await GenerateAsync(prompt, null);
+        }
+
+        public async Task<string> GenerateAsync(string prompt, string? modelName)
+        {
+            var apiKey = _configService.GetApiKey("gemini")
+                ?? _configuration["AI:Gemini:ApiKey"]
+                ?? string.Empty;
+
+            if (string.IsNullOrWhiteSpace(apiKey))
             {
                 throw new InvalidOperationException("Gemini API Key is missing. Please configure it in the Admin Panel.");
             }
 
-            var url = $"https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:generateContent?key={apiKey}";
+            var configuredModel = _configService.GetModel("gemini")
+                ?? _configuration["AI:Gemini:Model"]
+                ?? "gemini-1.5-flash";
+
+            var model = string.IsNullOrWhiteSpace(modelName) ? configuredModel : modelName.Trim();
+
+            Console.WriteLine($"Using provider: Gemini");
+            Console.WriteLine($"Using model: {model}");
+
+            var url = $"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={apiKey}";
 
             var requestBody = new
             {
@@ -64,6 +83,11 @@ namespace ErasmusAi.Api.Services.AI.Providers
             }
 
             return string.Empty;
+        }
+
+        public Task<string> ChatAsync(string message)
+        {
+            return GenerateAsync(message);
         }
     }
 }

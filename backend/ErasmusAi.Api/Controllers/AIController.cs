@@ -1,5 +1,7 @@
 using ErasmusAi.Api.Models.AI;
 using ErasmusAi.Api.Services.AI;
+using ErasmusAi.Api.Services.AI.Providers;
+using ErasmusAi.Api.Services.AI.Internal;
 using Microsoft.AspNetCore.Mvc;
 
 namespace ErasmusAi.Api.Controllers
@@ -13,19 +15,29 @@ namespace ErasmusAi.Api.Controllers
         private readonly ResponseFormatterService _responseFormatterService;
         private readonly IConfiguration _configuration;
         private readonly ProviderConfigService _providerConfig;
+        private readonly SmartContextReducerService _smartContextReducer;
 
         public AIController(
             AIService aiService, 
             PromptBuilderService promptBuilderService,
             ResponseFormatterService responseFormatterService,
             IConfiguration configuration,
-            ProviderConfigService providerConfig)
+            ProviderConfigService providerConfig,
+            SmartContextReducerService smartContextReducer)
         {
             _aiService = aiService;
             _promptBuilderService = promptBuilderService;
             _responseFormatterService = responseFormatterService;
             _configuration = configuration;
             _providerConfig = providerConfig;
+            _smartContextReducer = smartContextReducer;
+        }
+
+        [HttpGet("providers")]
+        [Produces("application/json")]
+        public IActionResult GetProviders()
+        {
+            return Ok(DynamicAIProvider.AvailableProviders);
         }
 
         [HttpGet("models")]
@@ -117,23 +129,48 @@ namespace ErasmusAi.Api.Controllers
                     {
                         "ollama" => "Ollama",
                         "groq" => "Groq",
+                        "gemini" => "Gemini",
+                        "huggingface" => "HuggingFace",
+                        "openai" => "OpenAI",
                         _ => "Unknown"
                     };
                 }
 
                 var rawProvider = _providerConfig.CurrentProvider;
                 var provider = NormalizeProvider(rawProvider);
-                var modelKey = rawProvider?.Trim().ToLowerInvariant() ?? string.Empty;
-                var model = _providerConfig.GetModel(modelKey) ?? string.Empty;
+                var providerKey = rawProvider?.Trim().ToLowerInvariant() ?? string.Empty;
+                var model = _providerConfig.GetModel(providerKey) ?? string.Empty;
+                
+                // Check API Key existence for non-local providers
+                bool apiKeyConfigured = false;
+                if (provider != "Ollama" && provider != "Unknown")
+                {
+                    var key = _providerConfig.GetApiKey(providerKey);
+                    apiKeyConfigured = !string.IsNullOrWhiteSpace(key);
+                }
+                else if (provider == "Ollama")
+                {
+                    apiKeyConfigured = true; // Local provider doesn't need key
+                }
 
-                Console.WriteLine($"Provider Status → {provider} | Model → {(string.IsNullOrWhiteSpace(model) ? "Unknown" : model)}");
+                Console.WriteLine($"Provider Status → {provider} | Model → {(string.IsNullOrWhiteSpace(model) ? "Unknown" : model)} | Key Configured: {apiKeyConfigured}");
 
-                return Ok(new { status = "OK", provider, model = string.IsNullOrWhiteSpace(model) ? "Unknown" : model });
+                return Ok(new { 
+                    status = "OK", 
+                    provider, 
+                    model = string.IsNullOrWhiteSpace(model) ? "Unknown" : model,
+                    apiKeyConfigured
+                });
             }
             catch (Exception ex)
             {
-                Console.WriteLine(ex.ToString());
-                return StatusCode(500, new { success = false, error = ex.Message });
+                Console.WriteLine($"Error in GetProviderStatus: {ex}");
+                return Ok(new { 
+                    status = "ERROR", 
+                    provider = "unknown", 
+                    model = "", 
+                    apiKeyConfigured = false 
+                });
             }
         }
 
@@ -297,6 +334,40 @@ namespace ErasmusAi.Api.Controllers
                 request.AdditionalNotes = request.AdditionalNotes ?? string.Empty;
                 request.Question = request.Question ?? string.Empty;
 
+                // SmartContextReducer Logic
+                string? trimmedCv = null;
+                string? trimmedProject = null;
+                string? trimmedForm = null;
+
+                if (request.EnableTextTrimmer)
+                {
+                    // Trim CV
+                    if (!string.IsNullOrEmpty(request.CVContent))
+                    {
+                        request.CVContent = _promptBuilderService.TrimCV(request.CVContent);
+                        trimmedCv = request.CVContent;
+                    }
+
+                    // Trim Project Info
+                    if (!string.IsNullOrEmpty(request.ApplicationContent))
+                    {
+                        request.ApplicationContent = _promptBuilderService.TrimProject(request.ApplicationContent);
+                        trimmedProject = request.ApplicationContent;
+                    }
+
+                    // Trim Form (Extract explicit questions)
+                    var cleanQuestions = _promptBuilderService.ExtractCleanQuestions(request.Question);
+                    if (cleanQuestions.Count > 0)
+                    {
+                        trimmedForm = string.Join("\n\n", cleanQuestions);
+                        // If it's a single question but was buried in junk, update it.
+                        if (cleanQuestions.Count == 1)
+                        {
+                            request.Question = cleanQuestions[0];
+                        }
+                    }
+                }
+
                 // Model Name Mapping Logic
                 // If using Groq, map "llama3:8b" to "llama-3.1-8b-instant"
                 // Ideally this should be in the Provider itself, but requested to be handled here safely.
@@ -334,28 +405,253 @@ namespace ErasmusAi.Api.Controllers
                     _providerConfig.SetModel(providerKey, modelToStore);
                 }
 
-                // PART 1: Batch generation (single LLM call)
-                // If request.Question contains multiple questions, we extract and answer in one batch.
-                var extractedQuestions = _promptBuilderService.ExtractCleanQuestions(request.Question);
-                if (extractedQuestions.Count >= 2 && request.IsMotivationLetter == false)
+                Console.WriteLine($"Application Mode: {request.ApplicationType ?? "Default"}");
+                Console.WriteLine($"Question Mode: {request.UseQuestionMode}");
+                Console.WriteLine($"Additional Notes: {request.AdditionalNotes}");
+
+                // PART 1: Determine questions to answer
+                var questionsToAnswer = new List<string>();
+
+                if (request.UseQuestionMode && !string.IsNullOrWhiteSpace(request.ApplicationContent))
                 {
-                    Console.WriteLine($"Extracted {extractedQuestions.Count} clean questions.");
-                    Console.WriteLine("Using single batch LLM call.");
-
-                    var batchPrompt = _promptBuilderService.BuildBatchPrompt(request, extractedQuestions);
-                    var batchResponse = await _aiService.GenerateAsync(batchPrompt, request.ModelName);
-
-                    var parsedAnswers = ParseNumberedAnswers(batchResponse, extractedQuestions.Count);
-                    var answers = new List<object>(extractedQuestions.Count);
-
-                    for (var i = 0; i < extractedQuestions.Count; i++)
+                    // Agentic Extraction for Question Mode
+                    Console.WriteLine("[QuestionMode] Agentic Extraction Started...");
+                    Console.WriteLine($"[QuestionMode] Advanced Form Mode: {request.UseAdvancedFormMode}");
+                    
+                    var sourceText = request.ApplicationContent;
+                    
+                    // PRE-PROCESSING: If content is huge, trim it first using SmartContextReducer logic (light version)
+                    if (sourceText.Length > 10000)
                     {
-                        var answerText = i < parsedAnswers.Count ? parsedAnswers[i] : string.Empty;
-                        var formatted = _responseFormatterService.FormatResponse(answerText, request.CharacterLimit);
-                        answers.Add(new { question = extractedQuestions[i], answer = formatted });
+                        Console.WriteLine("[QuestionMode] Content too large. Reducing before extraction...");
+                        sourceText = _promptBuilderService.CleanProjectInfo(sourceText);
                     }
+                    
+                    string extractionPrompt;
 
-                    return Ok(new { success = true, answers });
+                    if (request.UseQuestionMode)
+                    {
+                        // STRICT MODE: Question Mode has priority over Advanced Mode
+                        // OLD: Strict Logic (Only '?' and clear labels)
+                        extractionPrompt = @"Extract ONLY explicit application form questions.
+
+Ignore:
+- CV content
+- Personal information blocks
+- Website navigation
+- Headers
+- Legal disclaimers
+- Descriptions
+- Project explanations
+- Repeated content
+- Lines without question marks unless they are clearly form fields.
+- Lines containing 'Info Pack', 'Click the Link', 'Google Forms', 'Please read carefully', 'AI prohibited', 'Navigation', 'Blog', 'SSS', 'Anasayfa', 'Hakkımızda', 'Projeler', 'Fırsatlar', 'İletişim', 'Copyright'.
+- CV sections like 'WORK EXPERIENCE', 'EDUCATION AND TRAINING', 'Passport:', 'Date of birth:', 'Phone number:', 'LinkedIn:'.
+
+ONLY include lines that:
+- End with '?'
+- OR are clear form labels such as:
+  Name and Surname
+  Email Address
+  Phone Number
+  Date of Birth
+  Gender
+  City
+  Passport Type
+  Level of English
+  Yes/No questions
+
+If a line is a label (e.g. 'Name and Surname'), convert it to a question (e.g. 'What is your name and surname?').
+
+Do NOT include paragraphs.
+Do NOT include CV blocks.
+Do NOT include descriptive text.
+
+Return questions as a numbered list only.
+
+TEXT TO EXTRACT FROM:
+" + sourceText;
+                    }
+                    else if (request.UseAdvancedFormMode)
+                    {
+                        // NEW: Advanced Extraction Logic (Captures non-question mark fields)
+                        extractionPrompt = @"Extract ALL application form fields and questions.
+
+TARGETS TO EXTRACT:
+1. Questions ending with '?'.
+2. Form fields that require user input (e.g., 'Name', 'Email', 'Phone', 'Date of Birth', 'Passport Type', 'Gender', 'City', 'University', 'Major', 'Instagram').
+3. Short lines (< 80 chars) starting with a capital letter that look like labels.
+
+IGNORE:
+- Lines containing 'Info Pack', 'Click', 'AI prohibited', 'Google Forms', 'Navigation', 'Blog', 'Search', 'Contact', 'Anasayfa', 'Hakkımızda', 'Projeler', 'Fırsatlar', 'İletişim', 'Copyright'.
+- URLs (http/https).
+- Paragraphs longer than 150 characters.
+- CV sections (WORK EXPERIENCE, EDUCATION).
+
+TRANSFORMATION RULES:
+- If a line is a label (e.g. 'Name and Surname'), convert it to a natural question (e.g. 'What is your name and surname?').
+- If a line is 'Date of Birth', convert to 'What is your date of birth?'.
+- Keep 'Do you have a Passport?' as is.
+
+Return the final list of questions/fields as a numbered list.
+
+TEXT TO EXTRACT FROM:
+" + sourceText;
+                    }
+                    else
+                    {
+                        // OLD: Strict Logic (Only '?' and clear labels)
+                        extractionPrompt = @"Extract ONLY explicit application form questions.
+
+Ignore:
+- CV content
+- Personal information blocks
+- Website navigation
+- Headers
+- Legal disclaimers
+- Descriptions
+- Project explanations
+- Repeated content
+- Lines without question marks unless they are clearly form fields.
+- Lines containing 'Info Pack', 'Click the Link', 'Google Forms', 'Please read carefully', 'AI prohibited', 'Navigation', 'Blog', 'SSS', 'Anasayfa', 'Hakkımızda', 'Projeler', 'Fırsatlar', 'İletişim', 'Copyright'.
+- CV sections like 'WORK EXPERIENCE', 'EDUCATION AND TRAINING', 'Passport:', 'Date of birth:', 'Phone number:', 'LinkedIn:'.
+
+ONLY include lines that:
+- End with '?'
+- OR are clear form labels such as:
+  Name and Surname
+  Email Address
+  Phone Number
+  Date of Birth
+  Gender
+  City
+  Passport Type
+  Level of English
+  Yes/No questions
+
+If a line is a label (e.g. 'Name and Surname'), convert it to a question (e.g. 'What is your name and surname?').
+
+Do NOT include paragraphs.
+Do NOT include CV blocks.
+Do NOT include descriptive text.
+
+Return questions as a numbered list only.
+
+TEXT TO EXTRACT FROM:
+" + sourceText;
+                    }
+                    
+                    var extractionResponse = await _aiService.GenerateAsync(extractionPrompt, request.ModelName);
+                    
+                    if (!string.IsNullOrWhiteSpace(extractionResponse))
+                    {
+                        var lines = extractionResponse.Split(new[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries);
+                        foreach (var line in lines)
+                        {
+                            var q = line.Trim();
+                            // Cleanup: remove leading numbers/bullets
+                            q = System.Text.RegularExpressions.Regex.Replace(q, @"^(\d+[\.)]\s*|Q\d+\s*[:\.]\s*|- )", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase).Trim();
+                            
+                            if (!string.IsNullOrWhiteSpace(q) && q.Length > 5) 
+                            {
+                                questionsToAnswer.Add(q);
+                            }
+                        }
+                    }
+                    Console.WriteLine($"[QuestionMode] Extracted {questionsToAnswer.Count} questions:");
+                    foreach (var q in questionsToAnswer) Console.WriteLine($"- {q}");
+                }
+                else
+                {
+                    // Standard Extraction from "Question" field
+                    questionsToAnswer = _promptBuilderService.ExtractCleanQuestions(request.Question);
+                }
+
+                // Logic to use Batch/Loop processing:
+                // 1. If we have multiple questions (Bulk Mode)
+                // 2. OR if we are in Question Mode and found at least one question (Agentic Mode)
+                bool useBatchLogic = questionsToAnswer.Count >= 2;
+                if (request.UseQuestionMode && questionsToAnswer.Count >= 1) useBatchLogic = true;
+
+                if (useBatchLogic && request.IsMotivationLetter == false)
+                {
+                    Console.WriteLine($"Processing {questionsToAnswer.Count} questions.");
+                    
+                    if (request.EnableTextTrimmer)
+                    {
+                        // NEW: Per-Question Trimming Loop
+                        Console.WriteLine("[TextTrimmer] Enabled. Generating per-question answers with smart context reduction.");
+                        
+                        var answers = new List<object>();
+                        var debugContexts = new List<object>();
+                        
+                        // Base context for reduction
+                        var sourceContent = trimmedProject ?? request.ApplicationContent;
+                        
+                        var baseContext = $@"
+CV:
+{request.CVContent}
+
+PROJECT INFO:
+{sourceContent}
+
+NOTES:
+{request.AdditionalNotes}";
+
+                        for (var i = 0; i < questionsToAnswer.Count; i++)
+                        {
+                            var question = questionsToAnswer[i];
+                            
+                            // 1. Reduce context specifically for this question
+                            var specificContext = await _smartContextReducer.ReduceForSpecificQuestion(baseContext, question);
+                            
+                            // 2. Generate Answer for this single question
+                            var singleRequest = new AnswerGenerationRequest
+                            {
+                                CVContent = request.CVContent,
+                                ApplicationContent = specificContext, // Inject Reduced Context
+                                ApplicationType = request.ApplicationType,
+                                ProgramTopic = request.ProgramTopic,
+                                Question = question,
+                                LanguageLevel = request.LanguageLevel,
+                                CharacterLimit = request.CharacterLimit,
+                                AdditionalNotes = "", // Avoid duplication as notes are in specificContext
+                                IsMotivationLetter = false,
+                                UseQuestionMode = false, // We are answering a specific question now
+                                EnableTextTrimmer = false, // We already trimmed
+                                ModelName = request.ModelName
+                            };
+                            
+                            var prompt = _promptBuilderService.BuildPrompt(singleRequest);
+                            var response = await _aiService.GenerateAsync(prompt, request.ModelName);
+                            var formatted = _responseFormatterService.FormatResponse(response, request.CharacterLimit);
+                            
+                            answers.Add(new { question = question, answer = formatted });
+                            debugContexts.Add(new { index = i, question = question, trimmedContext = specificContext });
+                        }
+                        
+                        return Ok(new { success = true, answers, trimmedCv, trimmedProject, trimmedForm, debug = new { trimmedContexts = debugContexts } });
+                    }
+                    else
+                    {
+                        // OLD: Single Batch Call
+                        Console.WriteLine("Using single batch LLM call.");
+    
+                        var batchPrompt = _promptBuilderService.BuildBatchPrompt(request, questionsToAnswer);
+                        var batchResponse = await _aiService.GenerateAsync(batchPrompt, request.ModelName);
+    
+                        var parsedAnswers = ParseNumberedAnswers(batchResponse, questionsToAnswer.Count);
+                        var answers = new List<object>(questionsToAnswer.Count);
+                        
+                        for (var i = 0; i < questionsToAnswer.Count; i++)
+                        {
+                            var answerText = i < parsedAnswers.Count ? parsedAnswers[i] : string.Empty;
+                            var formatted = _responseFormatterService.FormatResponse(answerText, request.CharacterLimit);
+                            answers.Add(new { question = questionsToAnswer[i], answer = formatted });
+                        }
+    
+                        return Ok(new { success = true, answers, trimmedCv, trimmedProject, trimmedForm, debug = (object?)null });
+                    }
                 }
 
                 // Single-question generation (backward compatible)
@@ -364,12 +660,98 @@ namespace ErasmusAi.Api.Controllers
                     ? await _aiService.GenerateWithContextAsync(prompt, "", true, request.ModelName)
                     : await _aiService.GenerateAsync(prompt, request.ModelName);
 
-                var formattedResponse = _responseFormatterService.FormatResponse(response, request.CharacterLimit);
+                // META RESPONSE GUARD: Regenerate once if AI persona leaks
+                if (response.Contains("As an AI") || 
+                    response.Contains("I am an AI") || 
+                    response.Contains("I don't have a passport") || 
+                    response.Contains("I do not have a passport") || 
+                    response.Contains("As an assistant"))
+                {
+                    Console.WriteLine("[Guard] Meta response detected. Regenerating with strict persona...");
+                    
+                    var recoveryPrompt = "Reminder: You are the applicant. Answer as a human applicant. " + prompt;
+                    
+                    response = await _aiService.GenerateAsync(recoveryPrompt, request.ModelName);
+                }
+
+                // NEW: Split answers server-side if QuestionMode is ON and it wasn't a batch call
+                var answers = new List<object>();
+                
+                if (request.UseQuestionMode && !request.IsMotivationLetter)
+                {
+                     // Parse Q1: ... Answer: ... format
+                     var parsed = ParseNumberedAnswers(response, 0);
+                     if (parsed.Count > 0)
+                     {
+                         // Map back to structured object if possible
+                         // Since we don't have the questions list here easily without re-extraction, 
+                         // we will try to extract Question text from the response or just index them.
+                         
+                         // Better regex to capture Question AND Answer from the block
+                         // Pattern: Q\d+: (.*?) Answer: (.*?) (next Q or end)
+                         var regex = new System.Text.RegularExpressions.Regex(
+                            @"(?ms)^Q\d+:\s*(.*?)\s*Answer:\s*(.*?)(?=^Q\d+:|\z)",
+                            System.Text.RegularExpressions.RegexOptions.IgnoreCase
+                         );
+                         
+                         var matches = regex.Matches(response);
+                         if (matches.Count > 0)
+                         {
+                             foreach (System.Text.RegularExpressions.Match m in matches)
+                             {
+                                 answers.Add(new { 
+                                     question = m.Groups[1].Value.Trim(), 
+                                     answer = _responseFormatterService.FormatResponse(m.Groups[2].Value.Trim(), request.CharacterLimit)
+                                 });
+                             }
+                         }
+                         else
+                         {
+                             // Fallback to simple split if strict format failed
+                             for (int i = 0; i < parsed.Count; i++)
+                             {
+                                 answers.Add(new { question = $"Question {i+1}", answer = _responseFormatterService.FormatResponse(parsed[i], request.CharacterLimit) });
+                             }
+                         }
+                     }
+                     else
+                     {
+                         // No split found, return as single answer
+                         answers.Add(new { question = request.Question, answer = _responseFormatterService.FormatResponse(response, request.CharacterLimit) });
+                     }
+                }
+                else
+                {
+                    // Default single answer behavior
+                    answers.Add(new { question = request.Question, answer = _responseFormatterService.FormatResponse(response, request.CharacterLimit) });
+                }
+
+                object? debugInfo = null;
+                if (request.EnableTextTrimmer)
+                {
+                    // If we split answers, we should ideally try to map contexts, but for single-shot generation
+                    // we only have one global context.
+                    // We will return the same global context for all answers to support visibility.
+                    var contexts = new List<object>();
+                    for(int i=0; i < answers.Count; i++)
+                    {
+                        contexts.Add(new { index = i, question = "Global Context", trimmedContext = prompt });
+                    }
+                    
+                    debugInfo = new
+                    {
+                        trimmedContexts = contexts
+                    };
+                }
 
                 return Ok(new
                 {
                     success = true,
-                    answers = new[] { new { question = request.Question, answer = formattedResponse } }
+                    answers = answers,
+                    trimmedCv,
+                    trimmedProject,
+                    trimmedForm,
+                    debug = debugInfo
                 });
             }
             catch (Exception ex)

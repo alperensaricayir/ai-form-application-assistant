@@ -11,5 +11,7 @@ export interface AnswerGenerationRequest {
     modelName?: string;
     applicationContent?: string;
     isMotivationLetter?: boolean;
+    useQuestionMode?: boolean;
+    useAdvancedFormMode?: boolean;
     enableTextTrimmer?: boolean;
 }

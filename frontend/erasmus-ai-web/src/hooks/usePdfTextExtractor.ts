@@ -1,5 +1,6 @@
 import { useState, useCallback } from 'react';
-import { getDocument, GlobalWorkerOptions, type TextItem, type PDFDocumentProxy } from 'pdfjs-dist';
+import { getDocument, GlobalWorkerOptions, type PDFDocumentProxy } from 'pdfjs-dist';
+import type { TextItem } from 'pdfjs-dist/types/src/display/api';
 
 // Correctly load worker for Vite environment
 import workerSrc from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
@@ -58,9 +59,9 @@ export const usePdfTextExtractor = (): UsePdfTextExtractorReturn => {
             }
 
             setText(trimmedText);
-        } catch (err: any) {
-            // Keep the error silent in console as per requirement, but store message for user
-            setError(err.message || 'Failed to extract text from PDF.');
+        } catch (err: unknown) {
+            const message = err instanceof Error ? err.message : 'Failed to extract text from PDF.';
+            setError(message);
         } finally {
             setLoading(false);
         }

@@ -30,6 +30,10 @@ namespace ErasmusAi.Api.Models.AI
         public string? ApplicationContent { get; set; }
         public bool IsMotivationLetter { get; set; } = false;
 
+        public bool UseQuestionMode { get; set; } = false;
+
+        public bool UseAdvancedFormMode { get; set; } = false;
+
         public bool EnableTextTrimmer { get; set; } = false;
     }
 }

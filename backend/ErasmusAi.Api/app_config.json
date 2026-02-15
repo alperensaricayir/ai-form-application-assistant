@@ -1,0 +1,7 @@
+{
+  "CurrentProvider": "huggingface",
+  "Models": {
+    "ollama": "qwen2.5:0.5b",
+    "huggingface": "mistralai/Mistral-7B-Instruct-v0.2"
+  }
+}

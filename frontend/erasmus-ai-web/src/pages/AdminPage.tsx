@@ -1,13 +1,19 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { getProviderConfig, setProviderConfig, setApiKey, getOllamaModels, OllamaModelInfo, getProviderModels, ModelOption } from '../api/admin';
-import { getProviderStatus } from '../api/ai';
+import { getAiProviders } from '../api/ai';
 
-const PROVIDERS = ['ollama', 'gemini', 'groq', 'huggingface', 'openai'];
+const DEFAULT_MODEL_BY_PROVIDER: Record<string, string> = {
+    groq: 'llama-3.1-8b-instant',
+    huggingface: 'mistralai/Mistral-7B-Instruct-v0.2',
+    gemini: 'gemini-1.5-flash',
+    ollama: 'llama3:8b'
+};
 
 const AdminPage: React.FC = () => {
     const navigate = useNavigate();
     const [provider, setProvider] = useState<string>('ollama');
+    const [availableProviders, setAvailableProviders] = useState<string[]>([]);
     const [selectedModel, setSelectedModel] = useState<string>('');
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
@@ -26,7 +32,11 @@ const AdminPage: React.FC = () => {
     const [providerModelsLoading, setProviderModelsLoading] = useState(false);
 
     useEffect(() => {
-        fetchConfig();
+        const init = async () => {
+            await fetchProviders();
+            await fetchConfig();
+        };
+        init();
     }, []);
 
     useEffect(() => {
@@ -34,20 +44,33 @@ const AdminPage: React.FC = () => {
         if (provider === 'ollama') fetchOllamaModels();
     }, [provider]);
 
+    const fetchProviders = async () => {
+        try {
+            const providers = await getAiProviders();
+            if (providers && providers.length > 0) {
+                setAvailableProviders(providers);
+                // Ensure keyProvider is in the list (if default 'gemini' is not there)
+                if (!providers.includes(keyProvider) && providers.length > 0) {
+                     // Find first non-ollama provider for key default
+                     const firstKeyProvider = providers.find(p => p !== 'ollama');
+                     if (firstKeyProvider) setKeyProvider(firstKeyProvider);
+                }
+            }
+        } catch (err) {
+            console.error('Failed to fetch providers', err);
+            setError('Failed to load available providers');
+        }
+    };
+
     const fetchConfig = async () => {
         try {
-            // PART 3: Call provider-status instead of admin/config
-            const status = await getProviderStatus();
-            if (status.status === 'OK') {
-                setProvider(status.provider.toLowerCase());
-                if (status.model && status.model !== 'Unknown') {
-                    setSelectedModel(status.model);
-                }
+            const config = await getProviderConfig();
+            setProvider(config.provider);
+            if (config.model) {
+                setSelectedModel(config.model);
             } else {
-                // Fallback to old config if status fails (unlikely)
-                const config = await getProviderConfig();
-                setProvider(config.provider);
-                if (config.model) setSelectedModel(config.model);
+                const fallback = DEFAULT_MODEL_BY_PROVIDER[config.provider] || '';
+                if (fallback) setSelectedModel(fallback);
             }
         } catch (err) {
             console.error('Failed to fetch config', err);
@@ -58,13 +81,23 @@ const AdminPage: React.FC = () => {
     const fetchModelsForProvider = async () => {
         setProviderModelsLoading(true);
         try {
-            const models = await getProviderModels(provider);
-            setProviderModels(models);
-            if (!selectedModel && models.length > 0) {
-                setSelectedModel(models[0].id);
+            if (provider === 'ollama' || provider === 'groq') {
+                const models = await getProviderModels(provider);
+                setProviderModels(models);
+                if (!selectedModel && models.length > 0) {
+                    setSelectedModel(models[0].id);
+                }
+                if (selectedModel && models.every(m => m.id !== selectedModel) && models.length > 0) {
+                    setSelectedModel(models[0].id);
+                }
+                return;
             }
-            if (selectedModel && models.every(m => m.id !== selectedModel) && models.length > 0) {
-                setSelectedModel(models[0].id);
+
+            setProviderModels([]);
+            if (!selectedModel) {
+                // Do NOT auto-fill fallback for manual providers
+                // const fallback = DEFAULT_MODEL_BY_PROVIDER[provider] || '';
+                // if (fallback) setSelectedModel(fallback);
             }
         } catch (err) {
             console.error('Failed to fetch provider models', err);
@@ -89,7 +122,16 @@ const AdminPage: React.FC = () => {
     const handleProviderChange = async (e: React.ChangeEvent<HTMLSelectElement>) => {
         const newProvider = e.target.value;
         setProvider(newProvider);
-        // Auto-save on change? Or explicit save? Prompt says "Dropdown + Save button"
+        // Do NOT auto-reset model or auto-select default. User must enter manually for non-dropdown providers.
+        if (newProvider === 'ollama' || newProvider === 'groq') {
+             // For dropdown-based providers, we might clear it to force user selection, 
+             // but let's keep it empty so they pick from the list.
+             setSelectedModel(''); 
+        } else {
+             // For manual entry providers (HuggingFace, Gemini, OpenAI), keep the box empty 
+             // or let them type. Do NOT auto-inject defaults.
+             setSelectedModel('');
+        }
     };
 
     const saveProvider = async () => {
@@ -159,25 +201,54 @@ const AdminPage: React.FC = () => {
                             onChange={handleProviderChange}
                             className="block w-full max-w-xs rounded-md border-gray-300 dark:border-gray-600 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 sm:text-sm border p-2 bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
                         >
-                            {PROVIDERS.map(p => (
+                            {availableProviders.map(p => (
                                 <option key={p} value={p}>{p.toUpperCase()}</option>
                             ))}
                         </select>
 
-                        <select
-                            value={selectedModel}
-                            onChange={(e) => setSelectedModel(e.target.value)}
-                            disabled={providerModelsLoading || providerModels.length === 0}
-                            className="block w-full max-w-xs rounded-md border-gray-300 dark:border-gray-600 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 sm:text-sm border p-2 bg-white dark:bg-gray-700 text-gray-900 dark:text-white disabled:opacity-50"
-                        >
-                            {providerModelsLoading ? (
-                                <option>Loading models...</option>
-                            ) : (
-                                providerModels.map(m => (
-                                    <option key={m.id} value={m.id}>{m.name}</option>
-                                ))
-                            )}
-                        </select>
+                        {provider === 'ollama' ? (
+                            <select
+                                value={selectedModel}
+                                onChange={(e) => setSelectedModel(e.target.value)}
+                                disabled={providerModelsLoading || providerModels.length === 0}
+                                className="block w-full max-w-xs rounded-md border-gray-300 dark:border-gray-600 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 sm:text-sm border p-2 bg-white dark:bg-gray-700 text-gray-900 dark:text-white disabled:opacity-50"
+                            >
+                                {providerModelsLoading ? (
+                                    <option>Loading models...</option>
+                                ) : (
+                                    providerModels.map(m => (
+                                        <option key={m.id} value={m.id}>{m.name}</option>
+                                    ))
+                                )}
+                            </select>
+                        ) : provider === 'groq' ? (
+                            <select
+                                value={selectedModel}
+                                onChange={(e) => setSelectedModel(e.target.value)}
+                                disabled={providerModelsLoading || providerModels.length === 0}
+                                className="block w-full max-w-xs rounded-md border-gray-300 dark:border-gray-600 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 sm:text-sm border p-2 bg-white dark:bg-gray-700 text-gray-900 dark:text-white disabled:opacity-50"
+                            >
+                                {providerModelsLoading ? (
+                                    <option>Loading models...</option>
+                                ) : (
+                                    providerModels.map(m => (
+                                        <option key={m.id} value={m.id}>{m.name}</option>
+                                    ))
+                                )}
+                            </select>
+                        ) : provider === 'gemini' ? (
+                            // Hide model input for Gemini
+                            <span className="text-sm text-gray-500 dark:text-gray-400 italic">
+                                Model: Auto (Gemini 1.5 Flash)
+                            </span>
+                        ) : (
+                            <input
+                                value={selectedModel}
+                                onChange={(e) => setSelectedModel(e.target.value)}
+                                className="block w-full max-w-xs rounded-md border-gray-300 dark:border-gray-600 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 sm:text-sm border p-2 bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
+                                placeholder={DEFAULT_MODEL_BY_PROVIDER[provider] || 'Enter model id'}
+                            />
+                        )}
 
                         <button
                             onClick={saveProvider}
@@ -203,7 +274,7 @@ const AdminPage: React.FC = () => {
                                 onChange={(e) => setKeyProvider(e.target.value)}
                                 className="mt-1 block w-full rounded-md border-gray-300 dark:border-gray-600 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 sm:text-sm border p-2 bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
                             >
-                                {PROVIDERS.filter(p => p !== 'ollama').map(p => (
+                                {availableProviders.filter(p => p !== 'ollama').map(p => (
                                     <option key={p} value={p}>{p.toUpperCase()}</option>
                                 ))}
                             </select>

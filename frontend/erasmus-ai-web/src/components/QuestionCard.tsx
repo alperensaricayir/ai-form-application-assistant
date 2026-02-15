@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React from 'react';
 
 interface QuestionCardProps {
     index: number;
@@ -8,6 +8,8 @@ interface QuestionCardProps {
     error: string | null;
     usedFallback?: boolean;
     onGenerate: () => Promise<void>;
+    trimmedContext?: string; // New prop for showing reduced context
+    readOnly?: boolean;
 }
 
 export const QuestionCard: React.FC<QuestionCardProps> = ({
@@ -18,14 +20,26 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
     error,
     usedFallback,
     onGenerate,
+    trimmedContext,
+    readOnly = false,
 }) => {
     const [copied, setCopied] = React.useState(false);
+    const [showContext, setShowContext] = React.useState(false);
+    const [contextCopied, setContextCopied] = React.useState(false);
 
     const handleCopy = () => {
         if (answer) {
             navigator.clipboard.writeText(answer);
             setCopied(true);
             setTimeout(() => setCopied(false), 1500);
+        }
+    };
+
+    const handleCopyContext = () => {
+        if (trimmedContext) {
+            navigator.clipboard.writeText(trimmedContext);
+            setContextCopied(true);
+            setTimeout(() => setContextCopied(false), 1500);
         }
     };
 
@@ -39,7 +53,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
             </div>
 
             <div className="mt-4">
-                {!answer && !loading && !error && (
+                {!answer && !loading && !error && !readOnly && (
                     <button
                         onClick={onGenerate}
                         className="inline-flex items-center px-3 py-1.5 border border-transparent text-xs font-medium rounded-md text-indigo-700 bg-indigo-100 hover:bg-indigo-200 dark:bg-indigo-900 dark:text-indigo-200 dark:hover:bg-indigo-800 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500"
@@ -93,6 +107,40 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
                         <div className="prose max-w-none p-4 bg-gray-50 dark:bg-gray-700/50 rounded-lg text-gray-800 dark:text-gray-200 whitespace-pre-wrap border border-gray-100 dark:border-gray-600 text-sm leading-relaxed">
                             {answer}
                         </div>
+                        
+                        {trimmedContext && (
+                            <div className="mt-4 border-t border-gray-100 dark:border-gray-700 pt-2">
+                                <button
+                                    onClick={() => setShowContext(!showContext)}
+                                    className="flex items-center text-xs text-indigo-600 dark:text-indigo-400 hover:text-indigo-800 dark:hover:text-indigo-300 font-medium focus:outline-none"
+                                >
+                                    <svg className={`w-3 h-3 mr-1 transform transition-transform ${showContext ? 'rotate-90' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
+                                    </svg>
+                                    {showContext ? 'Hide Context' : '▼ Trimmed Context Used'}
+                                </button>
+                                
+                                {showContext && (
+                                    <div className="mt-2 relative animate-fadeIn">
+                                        <div className="absolute top-2 right-2">
+                                            <button
+                                                onClick={handleCopyContext}
+                                                className={`text-xs px-2 py-1 rounded border ${contextCopied ? 'bg-green-100 text-green-800 border-green-200' : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'}`}
+                                            >
+                                                {contextCopied ? 'Copied' : 'Copy'}
+                                            </button>
+                                        </div>
+                                        <textarea
+                                            readOnly
+                                            rows={6}
+                                            className="block w-full rounded-md border-gray-300 dark:border-gray-600 bg-gray-100 dark:bg-gray-900 text-gray-600 dark:text-gray-400 text-xs font-mono p-2 resize-none"
+                                            value={trimmedContext}
+                                        />
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
                         {usedFallback && (
                             <p className="mt-2 text-xs text-gray-500 dark:text-gray-400 italic flex items-center justify-end">
                                 <svg className="w-3 h-3 mr-1" fill="none" viewBox="0 0 24 24" stroke="currentColor">

@@ -50,7 +50,13 @@ namespace ErasmusAi.Api.Services.AI
                 "click the link",
                 "ai prohibited",
                 "please read carefully",
-                "google forms"
+                "google forms",
+                "navigation",
+                "blog",
+                "sss",
+                "fırsatlar",
+                "iletişim",
+                "copyright"
             };
 
             bool IsBanned(string line)
@@ -68,6 +74,11 @@ namespace ErasmusAi.Api.Services.AI
                 .Where(l => !string.IsNullOrWhiteSpace(l))
                 .Where(l => l.Length <= 250)
                 .Where(l => !IsBanned(l))
+                // Hard Filter: Exclude known CV headers
+                .Where(l => !l.Contains("WORK EXPERIENCE", StringComparison.OrdinalIgnoreCase))
+                .Where(l => !l.Contains("EDUCATION AND TRAINING", StringComparison.OrdinalIgnoreCase))
+                .Where(l => !l.StartsWith("Passport:", StringComparison.OrdinalIgnoreCase))
+                .Where(l => !l.StartsWith("Phone:", StringComparison.OrdinalIgnoreCase))
                 .ToList();
 
             var results = new List<string>();
@@ -102,7 +113,7 @@ namespace ErasmusAi.Api.Services.AI
             return results;
         }
 
-        private string CleanProjectInfo(string text)
+        public string CleanProjectInfo(string text)
         {
             if (string.IsNullOrWhiteSpace(text)) return string.Empty;
 
@@ -152,6 +163,19 @@ namespace ErasmusAi.Api.Services.AI
             }
 
             return sb.ToString();
+        }
+
+        public string TrimCV(string cv)
+        {
+            if (string.IsNullOrWhiteSpace(cv)) return string.Empty;
+            return cv.Length > 2000 ? cv.Substring(0, 2000) + "\n[...Truncated CV...]" : cv;
+        }
+
+        public string TrimProject(string project)
+        {
+            // Use existing CleanProjectInfo logic + length check
+            var cleaned = CleanProjectInfo(project);
+            return cleaned.Length > 1500 ? cleaned.Substring(0, 1500) + "\n[...Truncated Project...]" : cleaned;
         }
 
         public string BuildBatchPrompt(AnswerGenerationRequest request, IReadOnlyList<string> questions)
@@ -240,11 +264,11 @@ namespace ErasmusAi.Api.Services.AI
 
             var finalPrompt = BuildInternal(applicationContent);
 
-            // FEATURE: Hard Length Guard
-            if (request.EnableTextTrimmer && finalPrompt.Length > 12000)
+            // FEATURE: Hard Length Guard (User requested 6000 chars)
+            if (request.EnableTextTrimmer && finalPrompt.Length > 6000)
             {
                 // Calculate how much to cut
-                int excess = finalPrompt.Length - 12000;
+                int excess = finalPrompt.Length - 6000;
                 int currentAppContentLen = applicationContent.Length;
                 
                 // We truncate ONLY the project info section
@@ -294,9 +318,11 @@ namespace ErasmusAi.Api.Services.AI
             }
 
             // Role Definition
-            sb.AppendLine("You are a professional applicant applying for an international mobility program (like Erasmus+, Exchange, or Internship).");
-            sb.AppendLine("Your task is to write a high-quality, professional, and convincing answer to a specific application question based on my CV and the program details.");
-            sb.AppendLine("Question handling rules:");
+                sb.AppendLine("You are NOT an AI assistant. You are the applicant described in the CV.");
+                sb.AppendLine("You are a professional applicant applying for an international mobility program (like Erasmus+, Exchange, or Internship).");
+                sb.AppendLine("Your task is to write a high-quality, professional, and convincing answer to a specific application question based on my CV and the program details.");
+                sb.AppendLine("Never mention being an AI. Never explain the question. Never give advice. Only provide the direct answer as the applicant.");
+                sb.AppendLine("Question handling rules:");
             sb.AppendLine("- Treat ONLY explicit form questions as questions.");
             sb.AppendLine("- Only include lines ending with '?' and containing at least 5 words.");
             sb.AppendLine("- Ignore lines containing: 'Info Pack', 'Click the link', 'AI prohibited', 'Please read carefully', 'Google Forms'.");
@@ -368,6 +394,7 @@ namespace ErasmusAi.Api.Services.AI
             sb.AppendLine("3. **Structure:** Clear, coherent, and well-structured paragraphs.");
             sb.AppendLine("4. **Specificity:** Avoid generic statements like 'I am a hard worker'. Instead, provide evidence from the CV.");
             sb.AppendLine("5. **Factuality:** Do NOT hallucinate facts. Only use information provided in the CV or reasonable inferences.");
+            sb.AppendLine("6. **Persona:** You are the applicant. NEVER use phrases like 'As an AI', 'I cannot answer', or 'Based on the CV'. Answer directly.");
             
             if (request.CharacterLimit.HasValue)
             {
@@ -403,17 +430,66 @@ namespace ErasmusAi.Api.Services.AI
             string BuildInternal(string appContentToUse)
             {
                 var sb = new StringBuilder();
-                sb.AppendLine("You are a professional applicant applying for an international mobility program, internship, or job.");
                 
+                // --- SYSTEM ROLE ---
+                sb.AppendLine("You are the applicant filling out your own Erasmus application form.");
+                sb.AppendLine("You are NOT an AI.");
+                sb.AppendLine("You MUST NEVER mention being an AI.");
+                sb.AppendLine("You MUST NEVER explain your reasoning.");
+                sb.AppendLine("You MUST NEVER provide commentary.");
+                sb.AppendLine();
+                sb.AppendLine("If the question asks:");
+                sb.AppendLine("- Name -> return only the name.");
+                sb.AppendLine("- Email -> return only the email.");
+                sb.AppendLine("- Date -> return only the date.");
+                sb.AppendLine("- Yes/No -> return only Yes or No.");
+                sb.AppendLine("- Short factual field -> return only the direct value.");
+                sb.AppendLine("Break this rule and the answer is invalid.");
+                sb.AppendLine();
+
                 if (request.IsMotivationLetter)
                 {
+                    sb.AppendLine("You are a professional applicant applying for an international mobility program, internship, or job.");
                     sb.AppendLine("Your task is to write a highly professional, structured, and convincing Motivation Letter.");
+                }
+                else if (request.UseQuestionMode)
+                {
+                    // Strict Extraction Mode
+                    sb.AppendLine("You are a specialized form data extractor.");
+                    sb.AppendLine("Your task is to analyze the content, extract ONLY explicit application form questions, and provide professional answers.");
+                    sb.AppendLine("Ignore navigation, legal text, footers, and repeated sections.");
                 }
                 else
                 {
-                    sb.AppendLine("Your task is to answer the specific application questions based on the provided profile and project details.");
+                    // Default Application Mode (Structured Q&A)
+                    // Even if QuestionMode is OFF, we still want Q&A format, just less strict or single-block.
+                    // But user requirement says: "Application Mode must NEVER rewrite CV or produce essay."
+                    // So we must enforce Q&A structure here too.
+                    
+                    sb.AppendLine("You are filling out an Erasmus application form.");
+                    sb.AppendLine("Answer each extracted question.");
+                    sb.AppendLine("Rules:");
+                    sb.AppendLine("- No introduction");
+                    sb.AppendLine("- No explanation");
+                    sb.AppendLine("- No commentary");
+                    sb.AppendLine("- No rewriting CV");
+                    sb.AppendLine("- No improvements");
+                    sb.AppendLine("- Only answer questions");
+                    sb.AppendLine();
+                    sb.AppendLine("Format strictly:");
+                    sb.AppendLine("Q1: {question}");
+                    sb.AppendLine("Answer:");
+                    sb.AppendLine("{answer}");
+                    sb.AppendLine();
+                    sb.AppendLine("Repeat for all questions.");
                 }
+                
+                // Add System Separator for Provider Parsing
                 sb.AppendLine();
+                sb.AppendLine("###SYSTEM_END###");
+                sb.AppendLine();
+
+                // --- USER PROMPT ---
 
                 sb.AppendLine("==========================================");
                 sb.AppendLine("               CV SECTION");
@@ -447,8 +523,32 @@ namespace ErasmusAi.Api.Services.AI
                     sb.AppendLine("3. **Alignment:** Explicitly connect the applicant's CV details to the Application/Project details.");
                     sb.AppendLine("4. **No Hallucination:** Do not invent facts not present in the CV.");
                 }
+                else if (request.UseQuestionMode)
+                {
+                    // Strict Branching for Question Mode
+                    sb.AppendLine("You are filling an Erasmus application form.");
+                    sb.AppendLine("Answer each question separately.");
+                    sb.AppendLine("Rules:");
+                    sb.AppendLine("- Do NOT merge answers.");
+                    sb.AppendLine("- Do NOT generate essay style text.");
+                    sb.AppendLine("- Do NOT add introduction.");
+                    sb.AppendLine("- Do NOT add conclusion.");
+                    sb.AppendLine("- Do NOT comment.");
+                    sb.AppendLine("- Answer directly and concisely.");
+                    sb.AppendLine();
+                    sb.AppendLine("Output format:");
+                    sb.AppendLine("Q1: {question}");
+                    sb.AppendLine("Answer:");
+                    sb.AppendLine("{answer}");
+                    sb.AppendLine();
+                    sb.AppendLine("Q2: {question}");
+                    sb.AppendLine("Answer:");
+                    sb.AppendLine("{answer}");
+                    sb.AppendLine("Repeat until finished.");
+                }
                 else
                 {
+                    // Strict Branching for Paragraph Mode
                     if (!string.IsNullOrWhiteSpace(request.Question))
                     {
                         sb.AppendLine($"**Specific Question to Answer:** {request.Question}");
@@ -459,8 +559,15 @@ namespace ErasmusAi.Api.Services.AI
                     {
                         sb.AppendLine("1. Identify the key questions or requirements in the Application Section.");
                         sb.AppendLine("2. Provide structured answers or a comprehensive application text.");
+                        sb.AppendLine("3. **Constraint:** Never split by question numbers like 'Q1'. Return a single integrated text.");
                     }
                 }
+
+                sb.AppendLine();
+                sb.AppendLine("--- ADDITIONAL INSTRUCTIONS ---");
+                sb.AppendLine("You MUST follow these instructions strictly:");
+                sb.AppendLine(notes);
+                sb.AppendLine("--- END OF ADDITIONAL INSTRUCTIONS ---");
 
                 sb.AppendLine();
                 sb.AppendLine("==========================================");
@@ -472,11 +579,11 @@ namespace ErasmusAi.Api.Services.AI
 
             var finalPrompt = BuildInternal(appContent);
 
-            // FEATURE: Hard Length Guard
-            if (request.EnableTextTrimmer && finalPrompt.Length > 12000)
+            // FEATURE: Hard Length Guard (User requested 6000 chars)
+            if (request.EnableTextTrimmer && finalPrompt.Length > 6000)
             {
                 // Calculate how much to cut
-                int excess = finalPrompt.Length - 12000;
+                int excess = finalPrompt.Length - 6000;
                 int currentAppContentLen = appContent.Length;
                 
                 // We truncate ONLY the project info section
